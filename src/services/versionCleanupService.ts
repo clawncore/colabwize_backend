@@ -96,6 +96,10 @@ class VersionCleanupService {
           orderBy: {
             version: "asc", // Delete oldest versions first
           },
+          select: {
+            id: true,
+            word_count: true,
+          },
         });
 
         if (versionsToDelete.length > 0) {

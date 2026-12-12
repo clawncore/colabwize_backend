@@ -10,19 +10,19 @@ import {
 import { getTimeToVerification } from "./certificates";
 import activityRouter from "./activity";
 import { generateCertificate } from "./generate";
-import verifyRouter from "../certificates/verify";
 import v2Router from "./v2";
+import playbackRouter from "./playback";
 
 const router = express.Router();
-
-// Public verification route
-router.use("/", verifyRouter);
 
 // Activity Tracking Routes (MVP Core)
 router.use("/", activityRouter);
 
 // V2 Authorship Evidence Routes
 router.use("/", v2Router);
+
+// Playback trail (R2/Supabase + worker compaction)
+router.use("/", playbackRouter);
 
 // GET /api/authorship/certificates - Get all certificates for the authenticated user
 router.get("/certificates", getCertificates);
@@ -44,9 +44,6 @@ router.put("/certificates/:id", updateCertificate);
 
 // DELETE /api/authorship/certificates/:id - Delete a certificate
 router.delete("/certificates/:id", deleteCertificate);
-
-// GET /api/authorship/certificates/:id/download - Download a certificate
-router.get("/certificates/:id/download", downloadCertificate);
 
 // GET /api/authorship/verification-time - Get time to verification statistics
 router.get("/verification-time", getTimeToVerification);

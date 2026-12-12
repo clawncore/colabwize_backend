@@ -1,6 +1,8 @@
 import type { Destination, DestinationAdapter } from "./types";
 import { LocalDestinationAdapter } from "./localAdapter";
 import { CloudStorageDestinationAdapter, type CloudUploader } from "./cloudStorageAdapter";
+import { ZoteroDestinationAdapter } from "./zoteroAdapter";
+import { MendeleyDestinationAdapter } from "./mendeleyAdapter";
 
 /**
  * DestinationRegistry — name → adapter lookup used by the processor to resolve
@@ -49,7 +51,11 @@ export interface DestinationRegistryOptions {
 export function createDestinationRegistry(
   opts: DestinationRegistryOptions = {},
 ): DestinationRegistry {
-  const adapters: DestinationAdapter[] = [new LocalDestinationAdapter()];
+  const adapters: DestinationAdapter[] = [
+    new LocalDestinationAdapter(),
+    new ZoteroDestinationAdapter(),
+    new MendeleyDestinationAdapter(),
+  ];
 
   // Lazy require keeps the heavy provider graph out of unit-test imports.
   if (opts.uploaders || process.env.SKIP_CLOUD_PROVIDERS !== "true") {

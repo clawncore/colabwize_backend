@@ -16,6 +16,7 @@ import { HtmlOutputAdapter } from "./adapters/output/htmlAdapter";
 import { MarkdownOutputAdapter } from "./adapters/output/markdownAdapter";
 import { PlainTextAdapter } from "./adapters/output/textAdapter";
 import { SubmissionPackageAdapter } from "./ppe/adapter";
+import { PubrooterPackageAdapter } from "./pubrooter/adapter";
 
 export interface GenerateOptions {
   format: OutputFormat;
@@ -45,6 +46,7 @@ export class PublishingEngine {
       new HtmlOutputAdapter(),
       new MarkdownOutputAdapter(),
       new PlainTextAdapter(),
+      new PubrooterPackageAdapter(),
     ];
   }
 

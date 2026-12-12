@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import { authenticateExpressRequest } from "../../middleware/auth";
 import { DocumentUploadService } from "../../services/documentUploadService";
 import logger from "../../monitoring/logger";
+import versionSchedulesRouter from "./version-schedules";
 
 // Extend the Express Request type to include user property
 interface AuthenticatedRequest extends Request {
@@ -13,6 +14,7 @@ interface AuthenticatedRequest extends Request {
 }
 
 const router = Router();
+router.use("/", versionSchedulesRouter);
 
 // Get all projects for a user (with optional workspace filtering)
 router.get(
@@ -376,6 +378,11 @@ router.get(
       const project = await DocumentUploadService.getProjectById(
         projectId as string,
         userId,
+        {
+          includeContent: DocumentUploadService.parseIncludeContent(
+            req.query.includeContent,
+          ),
+        },
       );
 
       if (!project) {

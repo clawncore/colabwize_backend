@@ -161,13 +161,15 @@ export class SearchAlertService {
                         const matchCount = results.length;
 
                         // Update alert status
-                        await prisma.searchAlert.update({
-                            where: { id: alert.id },
+                        const claimed = await prisma.searchAlert.updateMany({
+                            where: { id: alert.id, is_active: true, last_checked: alert.last_checked },
                             data: {
                                 last_checked: now,
                                 new_matches_count: matchCount,
                             },
                         });
+                        // Another process may already have handled this due alert.
+                        if (!claimed.count) continue;
 
                         // Notify user if matches found and they have an email
                         if (matchCount > 0 && alert.user?.email) {

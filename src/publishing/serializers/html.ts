@@ -13,6 +13,7 @@ import {
   renderInTextCitation,
   renderBibliographyEnriched,
 } from "../citations/htmlCitation";
+import { renderFrontMatter } from "./frontMatter";
 
 /** Shared render context threaded through the serializer so in-text citations
  * and the bibliography share one "first occurrence" set and display order. */
@@ -30,6 +31,13 @@ export function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 }
+
+const COLUMN_CSS = `
+  body.cols-2 { max-width: 7.5in; }
+  body.cols-2 .paper-front { text-align: center; margin-bottom: 1.2em; }
+  body.cols-2 .paper-body { column-count: 2; column-gap: 0.28in; }
+  body.cols-2 .paper-body h1 { font-size: 12pt; }
+`;
 
 const PRINT_CSS = `
   body { font-family: Georgia, 'Times New Roman', serif; line-height: 1.5; max-width: 46em; margin: 2em auto; padding: 0 1em; color: #111; }
@@ -49,6 +57,9 @@ const PRINT_CSS = `
   code { font-family: 'Courier New', monospace; }
   blockquote { border-left: 3px solid #ccc; margin: 1em 0; padding-left: 1em; color: #444; }
   .page-break { page-break-after: always; }
+  .paper-front { margin-bottom: 2rem; }
+  .paper-front h1 { font-size: 1.6rem; margin-bottom: 0.4rem; }
+  .paper-front .byline, .paper-front .running-head { color: #333; }
   .equation { text-align: center; margin: 1em 0; font-style: italic; }
 `;
 
@@ -235,7 +246,9 @@ export function cdmToHtml(
   const refOrder = new Map(doc.references.map((r, i) => [r.id, i + 1]));
   const ctx: RenderCtx = { seen, refOrder };
 
-  const body = renderBlocks(doc.body, options.placeholderLabels, ctx);
+  const manuscript = renderBlocks(doc.body, options.placeholderLabels, ctx);
+  const twoColumn = doc.settings.pageGeometry.columns === 2;
+  const body = `${renderFrontMatter(doc)}${twoColumn ? `<div class="paper-body">\n${manuscript}\n</div>` : manuscript}`;
   // We always self-render the bibliography (ColabWize owns citations; Pandoc
   // only converts). The legacy `citeproc` flag still suppresses the inline
   // bibliography for any caller that hands bibliography generation to Pandoc,
@@ -275,9 +288,9 @@ export function cdmToHtml(
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${title}</title>
 ${metaTags}
-<style>${PRINT_CSS}</style>
+<style>${PRINT_CSS}${doc.settings.pageGeometry.columns === 2 ? COLUMN_CSS : ""}</style>
 </head>
-<body>
+<body${doc.settings.pageGeometry.columns === 2 ? ' class="cols-2"' : ""}>
 ${inner}
 </body>
 </html>`;

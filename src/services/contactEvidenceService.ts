@@ -2,6 +2,7 @@ import { prisma } from "../lib/prisma";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import { SecretsService } from "./secrets-service";
 import crypto from "crypto";
+import { mediaUrlForKey, R2Storage } from "./r2Storage";
 
 const BUCKET_NAME = "uploads";
 
@@ -28,11 +29,21 @@ export class ContactEvidenceService {
     mimeType: string,
     ticketNumber: string
   ): Promise<{ fileUrl: string; fileName: string; fileType: string; fileSize: number }> {
-    const client = await this.getClient();
-
     const extension = fileName.split(".").pop() || "bin";
     const fileUuid = crypto.randomUUID();
     const filePath = `contact-evidence/${ticketNumber}/${fileUuid}.${extension}`;
+
+    if (R2Storage.enabled()) {
+      await R2Storage.put(filePath, buffer, mimeType);
+      return {
+        fileUrl: mediaUrlForKey(filePath),
+        fileName,
+        fileType: mimeType,
+        fileSize: buffer.length,
+      };
+    }
+
+    const client = await this.getClient();
 
     const { error } = await client.storage
       .from(BUCKET_NAME)

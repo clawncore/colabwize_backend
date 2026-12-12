@@ -1,5 +1,6 @@
 import { RecycleBinService } from "../services/recycleBinService";
 import logger from "../monitoring/logger";
+import { purgeExpiredAcademicDocuments } from "../api/verification/documents";
 
 // Function to clean up expired items from the recycle bin
 async function cleanupExpiredItems() {
@@ -16,6 +17,9 @@ async function cleanupExpiredItems() {
 function scheduleCleanupTask() {
   // Run immediately when the server starts
   cleanupExpiredItems();
+  const purge = () => void purgeExpiredAcademicDocuments().catch(() => logger.error("Academic document cleanup failed"));
+  purge();
+  setInterval(purge, 60 * 60 * 1000).unref();
 
   // Schedule to run daily at midnight (00:00)
   const now = new Date();

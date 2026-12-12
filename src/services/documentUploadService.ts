@@ -194,11 +194,13 @@ export class DocumentUploadService {
         linked_library: true,
         created_at: true,
         updated_at: true,
+        workspace_id: true,
         originality_scans: {
           orderBy: {
             created_at: "desc",
           },
-          take: 1, // Get most recent scan
+          take: 1,
+          select: DocumentUploadService.scanSummarySelect,
         },
         citations: {
           take: 0, // Don't fetch citations list in dashboard
@@ -210,10 +212,20 @@ export class DocumentUploadService {
   }
 
   /**
-   * Gets a specific project by ID for a user
-   * Allows access if the user owns the project OR is a member of the project's workspace OR is a direct collaborator.
+   * Gets a specific project by ID for a user.
+   * Access is granted to the owner, a direct collaborator, or a workspace member.
+   *
+   * `includeContent` defaults to true because open, duplicate, and compare need
+   * the manuscript. Pass false for citation refreshes. Pass
+   * "unless-collaborative" so a workspace document is not read here — Yjs
+   * loads that manuscript once, on the collaboration connection.
    */
-  static async getProjectById(projectId: string, userId: string) {
+  static async getProjectById(
+    projectId: string,
+    userId: string,
+    options?: { includeContent?: boolean | "unless-collaborative" },
+  ) {
+    const includeContent = options?.includeContent ?? true;
     const project = await prisma.project.findFirst({
       where: {
         id: projectId,
@@ -227,22 +239,43 @@ export class DocumentUploadService {
           },
         ],
       },
-      include: {
+      select: {
+        ...DocumentUploadService.projectMetaSelect,
+        ...(includeContent === true ? { content: true } : {}),
         workspace: {
-          include: {
-            members: true,
-          },
+          select: { id: true, name: true },
         },
         originality_scans: {
-          orderBy: {
-            created_at: "desc",
-          },
+          orderBy: { created_at: "desc" },
+          take: 1,
+          select: DocumentUploadService.scanSummarySelect,
         },
         citations: true,
       },
     });
 
+    if (!project) return null;
+
+    if (includeContent === "unless-collaborative" && !project.workspace_id) {
+      const body = await prisma.project.findUnique({
+        where: { id: projectId },
+        select: { content: true },
+      });
+      return this.mapProjectWithProgress({
+        ...project,
+        content: body?.content,
+      });
+    }
+
     return this.mapProjectWithProgress(project);
+  }
+
+  static parseIncludeContent(
+    value: unknown,
+  ): boolean | "unless-collaborative" {
+    if (value === "false") return false;
+    if (value === "unless-collaborative") return "unless-collaborative";
+    return true;
   }
 
   /**
@@ -277,7 +310,8 @@ export class DocumentUploadService {
     outline?: any,
     updates?: any,
   ) {
-    // Update project record
+    // Do not return the manuscript. The caller already has the JSON it sent,
+    // and a Prisma update without `select` ships projects.content back out.
     const updatedProject = await (prisma.project as any).update({
       where: {
         id: projectId,
@@ -286,17 +320,16 @@ export class DocumentUploadService {
       data: {
         title,
         description,
-        content,
-        outline,
+        ...(content !== undefined ? { content } : {}),
+        ...(outline !== undefined ? { outline } : {}),
         word_count: wordCount,
-        citation_style: citationStyle,
+        ...(citationStyle !== undefined
+          ? { citation_style: citationStyle }
+          : {}),
         updated_at: new Date(),
         ...updates,
       },
-      include: {
-        originality_scans: true,
-        citations: true,
-      },
+      select: DocumentUploadService.projectMetaSelect,
     });
 
     return this.mapProjectWithProgress(updatedProject);
@@ -362,6 +395,8 @@ export class DocumentUploadService {
     outline: any = null,
     workspaceId?: string,
     linkedLibrary?: string | null,
+    citationStyle?: string | null,
+    dueDate?: string | null,
   ) {
     // Create project record in the database
     const project = await (prisma.project as any).create({
@@ -369,6 +404,8 @@ export class DocumentUploadService {
         user_id: userId,
         title,
         description,
+        citation_style: citationStyle || null,
+        due_date: dueDate ? new Date(dueDate) : null,
         content: content || {
           type: "doc",
           content: [
@@ -624,6 +661,40 @@ export class DocumentUploadService {
         return 0;
     }
   }
+
+  /** Scalars the client needs. `content` and `ydoc` are selected only on purpose. */
+  private static readonly projectMetaSelect = {
+    id: true,
+    user_id: true,
+    title: true,
+    description: true,
+    status: true,
+    word_count: true,
+    file_path: true,
+    file_type: true,
+    citation_style: true,
+    due_date: true,
+    created_at: true,
+    updated_at: true,
+    workspace_id: true,
+    linked_library: true,
+    outline: true,
+    assignmentId: true,
+  } as const;
+
+  /** Score fields only. `scanned_content` is a second copy of the manuscript. */
+  private static readonly scanSummarySelect = {
+    id: true,
+    project_id: true,
+    user_id: true,
+    overall_score: true,
+    classification: true,
+    words_scanned: true,
+    match_count: true,
+    scan_status: true,
+    scanned_at: true,
+    created_at: true,
+  } as const;
 
   /**
    * Maps a project object to include the progress field

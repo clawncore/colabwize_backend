@@ -159,6 +159,12 @@ export class ExportJobService {
 
     const complexity = this.estimateComplexity(cdm, input.format);
 
+    // Editor compiles always wait on the worker so Chrome/Pandoc never run
+    // inside the request that accepted the download.
+    if (settings.defer) {
+      return toEnqueued(record);
+    }
+
     if (complexity === "fast") {
       const completed = await this.deps.worker.runJob(jobId).then(() =>
         this.deps.store.get(jobId),

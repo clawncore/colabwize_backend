@@ -29,6 +29,7 @@ jest.mock("../src/lib/prisma", () => ({
       count: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
       findMany: jest.fn(),
     },
     subscription: {
@@ -129,6 +130,7 @@ const mockPlusSub = (userId: string) => ({
 });
 
 function setupRealTransaction() {
+  (prisma.referral.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
   (prisma.$transaction as jest.Mock).mockImplementation(
     async (fn: (tx: any) => Promise<any>) => {
       const tx = {

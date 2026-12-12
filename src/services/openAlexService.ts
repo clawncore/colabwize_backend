@@ -34,6 +34,43 @@ export class OpenAlexService {
         }
     }
 
+    /** Exact work lookup. OpenAlex accepts the DOI URL as the work id. */
+    static async getWorkByDoi(doi: string): Promise<AcademicPaper | null> {
+        const normalized = doi.replace(/^https?:\/\/(dx\.)?doi\.org\//i, "").trim();
+        if (!normalized) return null;
+        try {
+            const contactEmail = await SecretsService.getContactAdminEmail();
+            const response = await axios.get(`${this.API_URL}/https://doi.org/${normalized}`, {
+                params: { mailto: contactEmail || "support@colabwize.com" },
+            });
+            if (!response.data?.id) return null;
+            return this.mapToAcademicPaper(response.data);
+        } catch (error: any) {
+            if (error?.response?.status === 404) return null;
+            logger.warn("OpenAlex DOI lookup failed", { error: error.message, doi: normalized });
+            return null;
+        }
+    }
+
+    /** Title search. Year is compared after the hit, so a wrong library year still returns the paper. */
+    static async searchByTitle(title: string, limit: number = 5): Promise<AcademicPaper[]> {
+        const contactEmail = await SecretsService.getContactAdminEmail();
+        try {
+            const response = await axios.get(this.API_URL, {
+                params: {
+                    search: title,
+                    per_page: limit,
+                    mailto: contactEmail || "support@colabwize.com",
+                },
+            });
+            if (!response.data?.results) return [];
+            return response.data.results.map((work: any) => this.mapToAcademicPaper(work));
+        } catch (error: any) {
+            logger.warn("OpenAlex title search failed", { error: error.message, title });
+            return [];
+        }
+    }
+
     private static mapToAcademicPaper(work: any): AcademicPaper {
         return {
             id: work.id.replace("https://openalex.org/", ""),

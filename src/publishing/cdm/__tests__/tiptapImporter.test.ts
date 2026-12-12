@@ -188,4 +188,36 @@ describe("tiptapToCdm error handling", () => {
   it("throws on non-TipTap input", () => {
     expect(() => tiptapToCdm({ type: "notdoc", content: [] })).toThrow();
   });
+
+  it("keeps a captioned figure that stores the image on the figure itself", () => {
+    const cdm = tiptapToCdm({
+      type: "doc",
+      content: [{
+        type: "figure",
+        attrs: { src: "https://example.com/plate.png", alt: "Plate", caption: "Plate 1" },
+      }],
+    });
+    expect(cdm.body[0]).toMatchObject({
+      type: "figure",
+      src: "https://example.com/plate.png",
+      alt: "Plate",
+    });
+    expect(cdm.annotations?.some((item) => item.code === "figure_without_image")).toBeFalsy();
+  });
+
+  it("keeps a footnote in the paragraph text", () => {
+    const cdm = tiptapToCdm({
+      type: "doc",
+      content: [{
+        type: "paragraph",
+        content: [
+          { type: "text", text: "Claim" },
+          { type: "footnote", attrs: { footnoteNumber: 1, text: "See Smith." } },
+        ],
+      }],
+    });
+    const paragraph = cdm.body[0];
+    if (paragraph.type !== "paragraph") throw new Error("expected paragraph");
+    expect(paragraph.content.map((node) => ("text" in node ? node.text : "")).join("")).toContain("[1: See Smith.]");
+  });
 });

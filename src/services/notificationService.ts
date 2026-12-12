@@ -8,6 +8,7 @@ import { NotificationSettingsService } from "./notificationSettingsService";
 // Define notification types
 export type NotificationType =
   | "comment"
+  | "review_submitted"
   | "mention"
   | "document_change"
   | "document_shared"
@@ -115,6 +116,7 @@ const notificationTypeToSubscriptionFeature: Record<
 > = {
   // Collaboration notifications - available to all workspace members (core workspace feature)
   comment: null,
+  review_submitted: null,
   mention: null,
   document_change: null,
   document_shared: null,

@@ -19,7 +19,8 @@ export type OutputFormat =
   | "md"
   | "epub"
   | "txt"
-  | "submission";
+  | "submission"
+  | "pubrooter";
 
 export type CslStyle =
   | "apa"
@@ -59,9 +60,15 @@ export interface DocMetadata {
   abstract?: string;
   keywords: string[];
   runningHead?: string;
-  date?: string; // ISO-8601
+  date?: string; // ISO-8601 or a display date
   course?: string;
   instructor?: string;
+  correspondingEmail?: string;
+  funding?: string;
+  conflictOfInterest?: string;
+  dataAvailability?: string;
+  /** Journal named for PubRooter. Empty means PubRooter should match one. */
+  targetJournal?: string;
   doi?: string;
   license?: string;
 }

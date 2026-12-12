@@ -3,6 +3,7 @@ import { Readable } from "stream";
 import logger from "../monitoring/logger";
 import { prisma } from "../lib/prisma";
 import { SecretsService } from "./secrets-service";
+import { mediaUrlForKey, R2Storage } from "./r2Storage";
 
 interface UploadResult {
   url: string;
@@ -90,44 +91,44 @@ export class SupabaseStorageService {
       const timestamp = Date.now();
       const uniqueFileName = `${userId}/${timestamp}_${fileName}`;
 
-      // Upload to Supabase storage
-      const client = await this.getSupabaseClient();
-      let { data, error } = await client.storage
-        .from("uploads") // Use the uploads bucket
-        .upload(uniqueFileName, fileBuffer, {
-          contentType: mimeType,
-          upsert: false, // Don't overwrite existing files
-        });
-
-      // If bucket not found, try to create it and retry upload
-      if (error && error.message.includes("Bucket not found")) {
-        await this.ensureBucketExists();
-
-        // Retry upload
-        const retryResult = await client.storage
+      let publicUrl: string;
+      let storedPath = uniqueFileName;
+      if (R2Storage.enabled()) {
+        await R2Storage.put(uniqueFileName, fileBuffer, mimeType);
+        publicUrl = mediaUrlForKey(uniqueFileName);
+      } else {
+        const client = await this.getSupabaseClient();
+        let { data, error } = await client.storage
           .from("uploads")
           .upload(uniqueFileName, fileBuffer, {
             contentType: mimeType,
             upsert: false,
           });
 
-        data = retryResult.data;
-        error = retryResult.error;
-      }
+        if (error && error.message.includes("Bucket not found")) {
+          await this.ensureBucketExists();
+          const retryResult = await client.storage
+            .from("uploads")
+            .upload(uniqueFileName, fileBuffer, {
+              contentType: mimeType,
+              upsert: false,
+            });
+          data = retryResult.data;
+          error = retryResult.error;
+        }
 
-      if (error) {
-        logger.error("Supabase upload error", {
-          error: error.message,
-          fileName,
-          userId,
-        });
-        throw new Error(`Upload failed: ${error.message}`);
+        if (error) {
+          logger.error("Supabase upload error", {
+            error: error.message,
+            fileName,
+            userId,
+          });
+          throw new Error(`Upload failed: ${error.message}`);
+        }
+        storedPath = data!.path;
+        publicUrl = client.storage.from("uploads").getPublicUrl(uniqueFileName)
+          .data.publicUrl;
       }
-
-      // Get the public URL
-      const {
-        data: { publicUrl },
-      } = client.storage.from("uploads").getPublicUrl(uniqueFileName);
 
       // Store file metadata in the database if provided
       // F-26: Validate projectId ownership before storing file metadata
@@ -200,7 +201,7 @@ export class SupabaseStorageService {
       });
 
       return {
-        url: data!.path, // data is not null if error is null, ! assertion safe here
+        url: storedPath,
         publicUrl,
         path: uniqueFileName,
       };
@@ -229,9 +230,6 @@ export class SupabaseStorageService {
       const timestamp = Date.now();
       const uniqueFileName = `${userId}/${timestamp}_${fileName}`;
 
-      const client = await this.getSupabaseClient();
-
-      // Read the stream into a Blob for the Supabase SDK
       const chunks: Buffer[] = [];
       await new Promise<void>((resolve, reject) => {
         stream.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -240,37 +238,44 @@ export class SupabaseStorageService {
       });
       const buffer = Buffer.concat(chunks);
 
-      let { data, error } = await client.storage
-        .from("uploads")
-        .upload(uniqueFileName, buffer, {
-          contentType: mimeType,
-          upsert: false,
-        });
-
-      if (error && error.message.includes("Bucket not found")) {
-        await this.ensureBucketExists();
-        const retryResult = await client.storage
+      let publicUrl: string;
+      let storedPath = uniqueFileName;
+      if (R2Storage.enabled()) {
+        await R2Storage.put(uniqueFileName, buffer, mimeType);
+        publicUrl = mediaUrlForKey(uniqueFileName);
+      } else {
+        const client = await this.getSupabaseClient();
+        let { data, error } = await client.storage
           .from("uploads")
           .upload(uniqueFileName, buffer, {
             contentType: mimeType,
             upsert: false,
           });
-        data = retryResult.data;
-        error = retryResult.error;
-      }
 
-      if (error) {
-        logger.error("Supabase upload stream error", {
-          error: error.message,
-          fileName,
-          userId,
-        });
-        throw new Error(`Upload failed: ${error.message}`);
-      }
+        if (error && error.message.includes("Bucket not found")) {
+          await this.ensureBucketExists();
+          const retryResult = await client.storage
+            .from("uploads")
+            .upload(uniqueFileName, buffer, {
+              contentType: mimeType,
+              upsert: false,
+            });
+          data = retryResult.data;
+          error = retryResult.error;
+        }
 
-      const {
-        data: { publicUrl },
-      } = client.storage.from("uploads").getPublicUrl(uniqueFileName);
+        if (error) {
+          logger.error("Supabase upload stream error", {
+            error: error.message,
+            fileName,
+            userId,
+          });
+          throw new Error(`Upload failed: ${error.message}`);
+        }
+        storedPath = data!.path;
+        publicUrl = client.storage.from("uploads").getPublicUrl(uniqueFileName)
+          .data.publicUrl;
+      }
 
       // F-26: Validate projectId ownership before storing file metadata
       if (metadata?.projectId) {
@@ -337,7 +342,7 @@ export class SupabaseStorageService {
       });
 
       return {
-        url: data!.path,
+        url: storedPath,
         publicUrl,
         path: uniqueFileName,
       };
@@ -356,6 +361,10 @@ export class SupabaseStorageService {
    */
   static async downloadFile(filePath: string): Promise<Buffer> {
     try {
+      if (R2Storage.enabled()) {
+        const fromR2 = await R2Storage.get(filePath);
+        if (fromR2) return fromR2;
+      }
       const client = await this.getSupabaseClient();
       const { data, error } = await client.storage
         .from("uploads")
@@ -384,10 +393,13 @@ export class SupabaseStorageService {
    */
   static async deleteFile(filePath: string): Promise<boolean> {
     try {
+      const removedFromR2 = R2Storage.enabled()
+        ? await R2Storage.delete(filePath)
+        : false;
       const client = await this.getSupabaseClient();
       const { error } = await client.storage.from("uploads").remove([filePath]);
 
-      if (error) {
+      if (error && !removedFromR2) {
         logger.error("Supabase delete error", {
           error: error.message,
           filePath,
@@ -418,6 +430,9 @@ export class SupabaseStorageService {
    * Get file public URL
    */
   static async getFilePublicUrl(filePath: string): Promise<string> {
+    if (R2Storage.enabled() && (await R2Storage.exists(filePath))) {
+      return mediaUrlForKey(filePath);
+    }
     const client = await this.getSupabaseClient();
     const {
       data: { publicUrl },
@@ -434,6 +449,12 @@ export class SupabaseStorageService {
     expiresIn: number = 60,
     options?: { download?: string | boolean } // Add options parameter
   ): Promise<string> {
+    if (R2Storage.enabled() && (await R2Storage.exists(filePath))) {
+      const downloadName =
+        typeof options?.download === "string" ? options.download : undefined;
+      return R2Storage.presignGet(filePath, expiresIn, downloadName);
+    }
+
     const client = await this.getSupabaseClient();
 
     const signedUrlOptions: any = {};

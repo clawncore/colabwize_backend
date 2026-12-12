@@ -4,6 +4,8 @@ import { EmailService } from "./emailService";
 // Using native fetch (Node 18+)
 import SecretsService from "./secrets-service";
 
+class FeedbackAccessError extends Error {}
+
 interface UserFeedback {
   id: string;
   user_id: string | null;
@@ -205,12 +207,13 @@ export class FeedbackService {
       // Check if user is authorized to view this feedback
       const isAdmin = await this.isUserAdmin(userId);
       if (!isAdmin && feedback.user_id !== userId) {
-        throw new Error("Unauthorized access to feedback");
+        throw new FeedbackAccessError("Unauthorized access to feedback");
       }
 
       return feedback;
     } catch (error) {
       logger.error("Error fetching feedback by ID:", error);
+      if (error instanceof FeedbackAccessError) throw error;
       throw new Error("Failed to fetch feedback");
     }
   }
@@ -226,7 +229,7 @@ export class FeedbackService {
       // Check if user is admin
       const isAdmin = await this.isUserAdmin(userId);
       if (!isAdmin) {
-        throw new Error("Only administrators can update feedback status");
+        throw new FeedbackAccessError("Only administrators can update feedback status");
       }
 
       const updateData: any = {
@@ -294,6 +297,7 @@ export class FeedbackService {
       return feedback;
     } catch (error) {
       logger.error("Error updating feedback status:", error);
+      if (error instanceof FeedbackAccessError) throw error;
       throw new Error("Failed to update feedback status");
     }
   }
@@ -314,13 +318,13 @@ export class FeedbackService {
       });
 
       if (!feedback) {
-        throw new Error("Feedback not found");
+        throw new FeedbackAccessError("Feedback not found");
       }
 
       // Check if user is authorized to comment
       const isAdmin = await this.isUserAdmin(userId);
       if (!isAdmin && feedback.user_id !== userId) {
-        throw new Error("Unauthorized to comment on this feedback");
+        throw new FeedbackAccessError("Unauthorized to comment on this feedback");
       }
 
       const comment = await prisma.feedbackComment.create({
@@ -346,6 +350,7 @@ export class FeedbackService {
       return comment;
     } catch (error) {
       logger.error("Error adding feedback comment:", error);
+      if (error instanceof FeedbackAccessError) throw error;
       throw new Error("Failed to add feedback comment");
     }
   }
@@ -363,13 +368,13 @@ export class FeedbackService {
       });
 
       if (!feedback) {
-        throw new Error("Feedback not found");
+        throw new FeedbackAccessError("Feedback not found");
       }
 
       // Check if user is authorized to view comments
       const isAdmin = await this.isUserAdmin(userId);
       if (!isAdmin && feedback.user_id !== userId) {
-        throw new Error("Unauthorized to view comments on this feedback");
+        throw new FeedbackAccessError("Unauthorized to view comments on this feedback");
       }
 
       const whereClause: any = {
@@ -398,6 +403,7 @@ export class FeedbackService {
       });
     } catch (error) {
       logger.error("Error fetching feedback comments:", error);
+      if (error instanceof FeedbackAccessError) throw error;
       throw new Error("Failed to fetch feedback comments");
     }
   }
@@ -506,7 +512,7 @@ export class FeedbackService {
       // Check if user is admin
       const isAdmin = await this.isUserAdmin(userId);
       if (!isAdmin) {
-        throw new Error("Only administrators can view feedback statistics");
+        throw new FeedbackAccessError("Only administrators can view feedback statistics");
       }
 
       const totalFeedback = await prisma.userFeedback.count();
@@ -553,6 +559,7 @@ export class FeedbackService {
       };
     } catch (error) {
       logger.error("Error fetching feedback stats:", error);
+      if (error instanceof FeedbackAccessError) throw error;
       throw new Error("Failed to fetch feedback statistics");
     }
   }

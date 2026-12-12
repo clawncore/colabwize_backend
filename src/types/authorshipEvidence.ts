@@ -1,5 +1,6 @@
 export type AuthorshipEvidenceSource =
   | "hocuspocus"
+  | "hocuspocus_v2"
   | "editor_api"
   | "ai_service"
   | "client_sdk"
@@ -145,5 +146,18 @@ export interface AuthorshipConfidenceReportPayload {
     aiAssistedEvidence: number;
     collaborationSessions: number;
     anomalies: number;
+  };
+  observed?: {
+    writingMinutes: number;
+    insertedChars: number;
+    deletedChars: number;
+    serverEditCount: number;
+    aiSharePercent: number;
+    sessionCount: number;
+    activeDays: number;
+    firstEditAt: string | null;
+    lastEditAt: string | null;
+    peakEditingHours: number[];
+    characterChanges: number;
   };
 }

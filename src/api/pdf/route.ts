@@ -12,6 +12,7 @@ import { SecretsService } from "../../services/secrets-service";
 import { prisma } from "../../lib/prisma";
 import { PaperRecommendationService } from "../../services/paperRecommendationService";
 import { sendJsonResponse, sendErrorResponse } from "../../lib/api-response";
+import { R2Storage } from "../../services/r2Storage";
 
 // POST /api/pdf/upload
 export async function UPLOAD_PDF(req: Request, res: Response) {
@@ -79,8 +80,8 @@ export async function UPLOAD_PDF(req: Request, res: Response) {
 
     // 1. Store file metadata in DB using admin client (bypasses RLS)
     console.log("3. Getting admin client...");
-    const client = await getSupabaseAdminClient();
-    if (!client) {
+    const client = R2Storage.enabled() ? null : await getSupabaseAdminClient();
+    if (!R2Storage.enabled() && !client) {
       console.error("Admin client is null!");
       return sendErrorResponse(res, 500, "Database admin client not configured");
     }
@@ -89,8 +90,9 @@ export async function UPLOAD_PDF(req: Request, res: Response) {
     const docId = uuidv4(); // Generate UUID explicitly
     console.log("5. Uploading file to storage...");
 
-    // Ensure bucket exists
+    // Ensure bucket exists when the file is still stored on Supabase.
     try {
+      if (!client) throw new Error("R2 upload");
       const { data: buckets } = await client.storage.listBuckets();
       if (!buckets?.find((b: any) => b.name === "uploads")) {
         console.log("Creating 'uploads' bucket...");
@@ -112,6 +114,9 @@ export async function UPLOAD_PDF(req: Request, res: Response) {
     // Upload to Supabase Storage
     // Path: {userId}/{docId}.pdf
     const storagePath = `${userId}/${docId}.pdf`;
+    if (R2Storage.enabled()) {
+      await R2Storage.put(storagePath, buffer, "application/pdf");
+    } else {
     const { error: uploadError } = await client.storage
       .from("uploads")
       .upload(storagePath, buffer, {
@@ -124,6 +129,7 @@ export async function UPLOAD_PDF(req: Request, res: Response) {
       // Determine if it's a "Bucket not found" error and try to create it?
       // For now just throw
       throw new Error(`Failed to upload to storage: ${uploadError.message}`);
+    }
     }
 
     console.log("6. Inserting PDF metadata using Prisma...");
@@ -308,14 +314,23 @@ export async function GET_PDF_DOWNLOAD(req: Request, res: Response) {
       return sendErrorResponse(res, 404, "Document not found or access denied");
     }
 
+    const storagePath = `${userId}/${id}.pdf`;
+
+    if (R2Storage.enabled()) {
+      const fromR2 = await R2Storage.get(storagePath);
+      if (fromR2) {
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `inline; filename="${pdf.filename}"`);
+        return res.send(fromR2);
+      }
+    }
+
     const client = await getSupabaseAdminClient();
     if (!client) {
       return sendErrorResponse(res, 500, "Storage client not available");
     }
 
-    const storagePath = `${userId}/${id}.pdf`;
-
-    // Download from Supabase Storage
+    // Older PDFs still live in Supabase Storage.
     const { data, error } = await client.storage
       .from("uploads")
       .download(storagePath);

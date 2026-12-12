@@ -86,3 +86,58 @@ export const providerApiLimiter = rateLimit({
   },
 });
 
+// Review-link code checks. The pass itself also locks after repeated failures.
+export const reviewAccessLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 12,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many access attempts. Wait a minute and try again.",
+  },
+  handler: (req, res, next, options) => {
+    logger.warn(`Review access rate limit exceeded: ${req.ip}`);
+    res.status(options.statusCode).send(options.message);
+  },
+});
+
+// Stricter limiter for review write operations (create round, add pass, revoke).
+// Prevents a user from flooding the system with review invitations.
+export const reviewWriteLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: any) => {
+    return (req as any).user?.id || ipKeyGenerator(req);
+  },
+  message: {
+    success: false,
+    message: "Too many review actions. Slow down and try again later.",
+  },
+  handler: (req, res, next, options) => {
+    logger.warn(`Review write rate limit exceeded: user=${(req as any).user?.id || "anon"} ip=${req.ip} -> ${req.originalUrl}`);
+    res.status(options.statusCode).send(options.message);
+  },
+});
+
+// Stricter limiter for review submission (annotations submit).
+export const reviewSubmitLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: any) => {
+    return (req as any).user?.id || ipKeyGenerator(req);
+  },
+  message: {
+    success: false,
+    message: "Too many review submissions. Slow down and try again later.",
+  },
+  handler: (req, res, next, options) => {
+    logger.warn(`Review submit rate limit exceeded: user=${(req as any).user?.id || "anon"} ip=${req.ip} -> ${req.originalUrl}`);
+    res.status(options.statusCode).send(options.message);
+  },
+});
+

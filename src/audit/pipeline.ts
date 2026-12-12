@@ -2,7 +2,12 @@ import { v4 as uuidv4 } from "uuid";
 import { AuditJob, AuditReport, AuditContext, AuditPipelineStage, ExtractedCitation, ExtractedReference } from "./types";
 
 import { ALL_STAGES } from "./stages";
-import { persistAuditJobInBackground, persistAuditJobStatusInBackground } from "./persistence";
+import {
+    persistAuditJob,
+    persistAuditJobInBackground,
+    persistAuditJobStatusInBackground,
+    loadAuditJobFromDatabase,
+} from "./persistence";
 
 // In-memory store for active/completed audit jobs.
 // Persistence writes run in the background via persistence.ts, but this cache keeps the existing SSE flow fast.
@@ -82,7 +87,7 @@ function createInitialReport(jobAuthIds: { documentId: string; projectId: string
  * Initializes and queues a background audit job.
  * Returns the auditId immediately.
  */
-export function startAudit(documentId: string, projectId: string, docState: unknown, style: string = "APA", userId: string = ""): string {
+export function startAudit(documentId: string, projectId: string, docState: unknown, style: string = "APA", userId: string = "", settlement?: { confirm: () => Promise<void>; release: () => Promise<void> }): string {
     const auditId = uuidv4();
     const job: AuditJob = {
         auditId,
@@ -102,13 +107,11 @@ export function startAudit(documentId: string, projectId: string, docState: unkn
     }
 
     jobStore.set(auditId, job);
-    persistAuditJobInBackground(job);
-
     // Evict old completed jobs to prevent memory leak
     evictOldJobs();
 
     // Fire and forget the background execution
-    runPipeline(auditId, docState, userId).catch(err => {
+    runPipeline(auditId, docState, userId, settlement).catch(err => {
         const message = err instanceof Error ? err.message : "Unknown fatal error";
         const stack = err instanceof Error ? err.stack : "no stack";
         console.error(`[AuditPipeline] Fatal error in job ${auditId}: ${message}`);
@@ -128,7 +131,7 @@ export function startAudit(documentId: string, projectId: string, docState: unkn
 /**
  * Background worker that processes the pipeline stages synchronously
  */
-async function runPipeline(auditId: string, docState: unknown, userId: string) {
+async function runPipeline(auditId: string, docState: unknown, userId: string, settlement?: { confirm: () => Promise<void>; release: () => Promise<void> }) {
     const job = jobStore.get(auditId);
     if (!job) throw new Error("Job not found in store");
 
@@ -142,21 +145,20 @@ async function runPipeline(auditId: string, docState: unknown, userId: string) {
     };
 
     try {
+        await persistAuditJobStatusInBackground(job);
         for (const stage of PIPELINE_STAGES) {
-            // 1. Update State
+            // 1. Update State (memory only — persist once after the stage finishes)
             job.currentStage = stage.name;
             jobStore.set(auditId, job);
-            // Lightweight status-only persistence for intermediate stages (no full report JSON)
-            persistAuditJobStatusInBackground(job);
             console.log(`[AuditPipeline] ${auditId} - Starting Stage: ${stage.name}`);
 
             // 2. Execute Stage (with global timeout)
-            console.log(`[AuditPipeline] ${auditId} - Executing: ${stage.name}...`);
+            let timer: ReturnType<typeof setTimeout> | undefined;
             try {
                 await Promise.race([
                     stage.execute(job, context),
                     new Promise<never>((_, reject) =>
-                        setTimeout(
+                        timer = setTimeout(
                             () => reject(new Error(`Stage "${stage.name}" timed out after ${STAGE_TIMEOUT_MS / 1000}s`)),
                             STAGE_TIMEOUT_MS
                         )
@@ -168,6 +170,7 @@ async function runPipeline(auditId: string, docState: unknown, userId: string) {
                 const stack = error instanceof Error ? error.stack : "no stack";
                 console.error(`[AuditPipeline] ${auditId} - Stage FAILED: ${stage.name} - ${message}`);
                 console.error(`[AuditPipeline] ${auditId} - Stack: ${stack}`);
+                if (job.report) job.report.partial = true;
                 job.report?.issues.push({
                     id: uuidv4(),
                     category: "EXTRACTION",
@@ -177,26 +180,36 @@ async function runPipeline(auditId: string, docState: unknown, userId: string) {
                     suggestedFix: "Review the audit report for partial results or retry the audit.",
                     autoFixAvailable: false,
                 });
+            } finally {
+                clearTimeout(timer);
             }
 
-            // 3. Accumulate Progress
+            // 3. Accumulate Progress + single status persist per stage
             job.progress = Math.min(100, job.progress + stage.weight);
             jobStore.set(auditId, job);
-            // Lightweight status-only persistence for intermediate stages
-            persistAuditJobStatusInBackground(job);
+            await persistAuditJobStatusInBackground(job);
 
-            // Artificial delay to prevent event loop starving on massive docs,
-            // and allow SSE to flush if needed.
-            await new Promise(resolve => setTimeout(resolve, 50));
+            // Yield so SSE / other requests can flush without a long artificial delay.
+            await new Promise((resolve) => setTimeout(resolve, 0));
         }
 
         // 4. Finalize
+        if (job.report?.partial) {
+            job.report.integrityIndex = undefined;
+            job.report.summary.complianceScore = null;
+        }
         job.progress = 100;
-        job.status = "COMPLETED";
-        job.currentStage = "DONE";
-        job.completedAt = new Date().toISOString();
-        jobStore.set(auditId, job);
-        persistAuditJobInBackground(job);
+        const completedJob: AuditJob = {
+            ...job,
+            report: structuredClone(job.report),
+            status: "COMPLETED",
+            currentStage: "DONE",
+            completedAt: new Date().toISOString(),
+        };
+        await persistAuditJob(completedJob);
+        if (completedJob.report?.partial) await settlement?.release();
+        else await settlement?.confirm();
+        jobStore.set(auditId, completedJob);
 
         console.log(`[AuditPipeline] ${auditId} - COMPLETED.`);
 
@@ -205,6 +218,7 @@ async function runPipeline(auditId: string, docState: unknown, userId: string) {
         const stack = error instanceof Error ? error.stack : "no stack";
         console.error(`[AuditPipeline] ${auditId} - FATAL pipeline error: ${message}`);
         console.error(`[AuditPipeline] ${auditId} - Stack: ${stack}`);
+        await settlement?.release().catch(releaseError => console.error("[AuditPipeline] Could not release billing hold", releaseError));
         job.status = "FAILED";
         job.error = message;
         job.completedAt = new Date().toISOString();
@@ -214,8 +228,23 @@ async function runPipeline(auditId: string, docState: unknown, userId: string) {
 }
 
 /**
- * Retrieve the current state of a registered job.
+ * Retrieve the current state of a registered job (in-memory only).
  */
 export function getJobState(auditId: string): AuditJob | null {
     return jobStore.get(auditId) || null;
+}
+
+/**
+ * Memory first, then persisted AuditJob/AuditReport. Used by SSE resume and GET /job.
+ */
+export async function resolveJobState(auditId: string): Promise<AuditJob | null> {
+    const cached = jobStore.get(auditId);
+    if (cached) return cached;
+
+    const persisted = await loadAuditJobFromDatabase(auditId);
+    if (persisted) {
+        // Warm the cache so subsequent SSE polls stay cheap.
+        jobStore.set(auditId, persisted);
+    }
+    return persisted;
 }

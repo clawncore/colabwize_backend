@@ -2,7 +2,8 @@ import { v4 as uuidv4 } from "uuid";
 import { AuditIssueCategory, AuditJob, AuditContext, AuditPipelineStage, ExtractedReference } from "../types";
 import { CitationMatcher } from "../../services/citationAudit/citationMatcher";
 import { ExternalVerificationService } from "../../services/citationAudit/externalVerification";
-import { CitationStyle, ExtractedPattern, ReferenceEntry, VerificationResult } from "../../types/citationAudit";
+import { resolveLibraryPairs } from "../../services/citationAudit/libraryBackbone";
+import { VerificationResult } from "../../types/citationAudit";
 
 /**
  * Stage: Database Verification
@@ -15,27 +16,8 @@ export const VerificationStage: AuditPipelineStage = {
     execute: async (job: AuditJob, context: AuditContext) => {
         const { citations, bibliography } = context;
 
-        // 1. Format raw extracted arrays for the CitationMatcher
-        const formattedInline = citations.map((cit): ExtractedPattern => ({
-            text: cit.text,
-            start: cit.start,
-            end: cit.end,
-            section: "BODY", // Added required section property
-            patternType: "NUMERIC_BRACKET", // Added a valid PatternType
-            context: cit.text // passing the citation itself as context if none other available
-        }));
-
-        const formattedRefs: ReferenceEntry[] = bibliography.map((ref, i) => ({
-            rawText: ref.text,
-            index: i,
-            start: ref.start ?? 0,
-            end: ref.end ?? ref.start + ref.text.length
-        }));
-
-        // 2. Match Citations using robust AI logic, not just UUIDs
-        // We'll assume APA as default if style isn't strictly defined
-        const style: CitationStyle = job.report!.metadata.style as CitationStyle || "APA";
-        const pairs = CitationMatcher.matchCitations(formattedInline, formattedRefs, style);
+        // Resolve library ids first, then try unambiguous matches for unlinked citations.
+        const pairs = await resolveLibraryPairs(job.projectId, citations, bibliography);
 
         // Update the context mapping for later stages
         const refMap = new Map<string, ExtractedReference>();
@@ -44,93 +26,24 @@ export const VerificationStage: AuditPipelineStage = {
         });
         context.citationIdMap = refMap;
 
-        // 3. Fetch previous audit hashes for incremental audit
-        const { prisma: prismaClient } = require("../../lib/prisma");
-        const previousHashes = new Set<string>();
+        const verificationResults: VerificationResult[] = await ExternalVerificationService.verifyCitationPairs(pairs, context.userId);
 
-        // Guard: Prisma client may not have audit models if not regenerated
-        if (prismaClient.auditJob && prismaClient.citationPairHash) {
-            try {
-                const previousAudit = await prismaClient.auditJob.findFirst({
-                    where: {
-                        document_id: job.documentId,
-                        status: "COMPLETED",
-                        id: { not: job.auditId },
-                    },
-                    orderBy: { completed_at: "desc" },
-                    select: { id: true },
-                });
-
-                if (previousAudit) {
-                    const prevHashes = await prismaClient.citationPairHash.findMany({
-                        where: { document_id: job.documentId },
-                        select: { pair_hash: true },
-                    });
-                    prevHashes.forEach((h: any) => previousHashes.add(h.pair_hash));
-                    console.log(`[Stage] DB_VERIFICATION: Found ${previousHashes.size} previous pair hashes for incremental audit.`);
-                }
-            } catch (e) {
-                // Incremental audit lookup failure should not block the audit
-                console.warn("[Stage] DB_VERIFICATION: Failed to fetch previous hashes, running full audit.", e);
-            }
-        } else {
-            console.log("[Stage] DB_VERIFICATION: Audit models not available on Prisma client — running full audit.");
-        }
-
-        // 4. Verify against external databases (with caching + incremental support)
-        console.log(`[Stage] DB_VERIFICATION: Fetching DB verification for ${pairs.length} pairs...`);
-        const verificationResults: VerificationResult[] = await ExternalVerificationService.verifyCitationPairs(
-            pairs,
-            context.userId,
-            {
-                skipUnchanged: previousHashes.size > 0,
-                previousHashes,
-            }
-        );
-
-        // 5. Store current pair hashes for future incremental audits (if Prisma models available)
-        if (prismaClient.citationPairHash) {
-            try {
-                const currentHashes = pairs.map((pair) => ({
-                    document_id: job.documentId,
-                    project_id: job.projectId,
-                    pair_hash: ExternalVerificationService.computePairHash(pair),
-                    citation_text: pair.inline.text,
-                    reference_text: pair.reference?.rawText ?? null,
-                }));
-
-                // Delete old hashes and insert new ones in a transaction
-                await prismaClient.$transaction([
-                    prismaClient.citationPairHash.deleteMany({
-                        where: { document_id: job.documentId },
-                    }),
-                    ...currentHashes.map((h: any) =>
-                        prismaClient.citationPairHash.upsert({
-                            where: {
-                                document_id_pair_hash: {
-                                    document_id: h.document_id,
-                                    pair_hash: h.pair_hash,
-                                },
-                            },
-                            create: h,
-                            update: h,
-                        })
-                    ),
-                ]);
-            } catch (e) {
-                console.warn("[Stage] DB_VERIFICATION: Failed to store pair hashes (non-fatal).", e);
-            }
-        }
-
-        // Map reference index back to verification results
+        // Map a library id back onto the bibliography entry that carries the same id.
         verificationResults.forEach((res, idx) => {
-            res.referenceIndex = pairs[idx].reference?.index;
+            const libraryId = pairs[idx].reference?.libraryId;
+            const bibIndex = libraryId ? bibliography.findIndex((ref) => ref.id === libraryId) : pairs[idx].reference?.index ?? -1;
+            res.referenceIndex = bibIndex >= 0 ? bibIndex : undefined;
+            (res as VerificationResult & { citationId?: string }).citationId = pairs[idx]?.inline.citationId;
         });
 
-        // 6. Calculate stats and map flags
+        // 6. Calculate stats and map flags (status taxonomy — never treat outages as fabrication)
         let confirmed = 0;
-        let hallucinations = 0;
+        let notFound = 0;
         let mismatches = 0;
+        let providerIssues = 0;
+        let insufficient = 0;
+        let retracted = 0;
+        let fabricationSignals = 0;
         let unsupported = 0;
 
         job.report!.flags = [];
@@ -138,57 +51,209 @@ export const VerificationStage: AuditPipelineStage = {
 
         let brokenCitations = 0;
 
-        for (const res of verificationResults) {
-            if (res.status === 'VERIFIED') { // 'CONFIRMED' is not a valid VerificationStatus
-                if (res.semanticSupport?.status !== 'DISPUTED') {
+        verificationResults.forEach((res, idx) => {
+            const location = { startPos: res.inlineLocation.start, endPos: res.inlineLocation.end };
+            const citationText = res.inlineLocation.text;
+            const pair = pairs[idx];
+
+            if (res.status === "VERIFIED") {
+                if (res.semanticSupport?.status !== "DISPUTED") {
                     confirmed++;
                 } else {
                     unsupported++;
                 }
-            } else if (res.status === 'VERIFICATION_FAILED') { // 'NOT_FOUND' is not a valid VerificationStatus
-                hallucinations++;
-                brokenCitations++; // A hallucination is effectively a broken link to reality
+                return;
+            }
 
-                // Add to modal flags
-                job.report!.flags!.push({
-                    ruleId: 'UNVERIFIED_SOURCE',
-                    message: res.message,
-                    anchor: res.inlineLocation,
-                    reason: 'Source could not be found in academic databases.',
-                    action: 'Provide a real reference or remove the citation.'
-                });
-
-                // Add to standard sidebar issues
+            if (res.status === "RETRY_REQUIRED" || res.status === "PROVIDER_ERROR" || res.status === "RATE_LIMITED") {
+                providerIssues++;
                 job.report!.issues.push({
                     id: uuidv4(),
-                    type: "UNVERIFIED_SOURCE",
+                    category: "VERIFICATION",
+                    type: "PROVIDER_UNAVAILABLE",
+                    severity: "INFO",
+                    location,
+                    message: res.message,
+                    suggestedFix: "Retry the audit when academic databases are available. This does not count against integrity.",
+                    autoFixAvailable: false,
+                    citationText,
+                });
+                return;
+            }
+
+            if (res.status === "INSUFFICIENT_INFO" || res.status === "INSUFFICIENT_EVIDENCE") {
+                insufficient++;
+                job.report!.issues.push({
+                    id: uuidv4(),
+                    category: "VERIFICATION",
+                    type: "INSUFFICIENT_EVIDENCE",
+                    severity: "MINOR",
+                    location,
+                    message: res.message,
+                    suggestedFix: "Add a DOI, fuller title, or library metadata, then re-run the audit.",
+                    suggestedItems: res.suggestedMatches,
+                    autoFixAvailable: true,
+                    action: "SEARCH",
+                    citationText,
+                });
+                return;
+            }
+
+            if (res.status === "METADATA_MISMATCH") {
+                mismatches++;
+                brokenCitations++;
+                job.report!.issues.push({
+                    id: uuidv4(),
+                    category: "VERIFICATION",
+                    type: "METADATA_MISMATCH",
+                    severity: "MAJOR",
+                    location,
+                    message: res.message,
+                    suggestedFix: "Update the citation metadata to match the database record, or search for the correct source.",
+                    suggestedItems: res.suggestedMatches,
+                    autoFixAvailable: true,
+                    action: "SEARCH",
+                    citationText,
+                    selectedSource: res.foundPaper
+                        ? { title: res.foundPaper.title, doi: res.foundPaper.doi, url: res.foundPaper.url }
+                        : undefined,
+                });
+                return;
+            }
+
+            if (res.status === "RETRACTED") {
+                retracted++;
+                brokenCitations++;
+                job.report!.issues.push({
+                    id: uuidv4(),
+                    category: "VERIFICATION",
+                    type: "RETRACTED_REFERENCE",
                     severity: "CRITICAL",
-                    location: { startPos: res.inlineLocation.start, endPos: res.inlineLocation.end },
+                    location,
+                    message: res.message,
+                    suggestedFix: "Remove this citation or replace it with a non-retracted source.",
+                    autoFixAvailable: true,
+                    action: "REMOVE",
+                    citationText,
+                });
+                return;
+            }
+
+            if (res.status === "POTENTIAL_FABRICATION") {
+                fabricationSignals++;
+                brokenCitations++;
+                job.report!.flags!.push({
+                    ruleId: "POTENTIAL_FABRICATION",
+                    message: res.message,
+                    anchor: res.inlineLocation,
+                    reason: "Strong fabrication signal from verification.",
+                    action: "Provide a real reference or remove the citation.",
+                });
+                job.report!.issues.push({
+                    id: uuidv4(),
+                    category: "VERIFICATION",
+                    type: "POTENTIAL_FABRICATION",
+                    severity: "CRITICAL",
+                    location,
                     message: res.message,
                     suggestedFix: "Remove or replace with a verified academic source.",
                     suggestedItems: res.suggestedMatches,
-                    autoFixAvailable: true
+                    autoFixAvailable: true,
+                    action: "REMOVE",
+                    citationText,
                 });
+                return;
+            }
 
-            } else if (res.status === 'UNMATCHED_REFERENCE') {
+            if (res.status === "UNMATCHED_REFERENCE") {
                 brokenCitations++;
-                // Add to standard sidebar issues
                 job.report!.issues.push({
                     id: uuidv4(),
+                    category: "MAPPING",
                     type: "BROKEN_REFERENCE",
                     severity: "MAJOR",
-                    location: { startPos: res.inlineLocation.start, endPos: res.inlineLocation.end },
+                    location,
                     message: res.message,
-                    suggestedFix: "Add the full reference to the bibliography section.",
+                    suggestedFix: pair?.inline.citationId
+                        ? "The citation id is missing from this project's library. Insert the source again from the citation library."
+                        : "Check the bibliography for a unique matching entry or link this citation to a library source.",
                     suggestedItems: res.suggestedMatches,
-                    autoFixAvailable: true
+                    autoFixAvailable: true,
+                    action: "SEARCH",
+                    citationText,
                 });
-            } else {
-                mismatches++;
+                return;
             }
-        }
+
+            // NOT_FOUND / VERIFICATION_FAILED (legacy) — not found, not fabrication
+            if (res.status === "NOT_FOUND" || res.status === "VERIFICATION_FAILED" || res.status === "UNVERIFIED") {
+                notFound++;
+                brokenCitations++;
+                job.report!.flags!.push({
+                    ruleId: "UNVERIFIED_SOURCE",
+                    message: res.message,
+                    anchor: res.inlineLocation,
+                    reason: "Source could not be found in academic databases.",
+                    action: "Provide a real reference or remove the citation.",
+                });
+                job.report!.issues.push({
+                    id: uuidv4(),
+                    category: "VERIFICATION",
+                    type: "UNVERIFIED_SOURCE",
+                    severity: "CRITICAL",
+                    location,
+                    message: res.message,
+                    suggestedFix: "Search for a matching source or remove the citation.",
+                    suggestedItems: res.suggestedMatches,
+                    autoFixAvailable: true,
+                    action: "SEARCH",
+                    citationText,
+                });
+                return;
+            }
+
+            mismatches++;
+        });
+
+        // Alias for score breakdown labels
+        const hallucinations = fabricationSignals; // only real fabrication signals
 
         job.report!.verificationResults = verificationResults;
+        job.report!.citationRecords = pairs.map((pair, index) => {
+            const result = verificationResults[index];
+            return {
+                citationId: pair.inline.citationId || null,
+                label: pair.inline.text,
+                position: { start: pair.inline.start, end: pair.inline.end },
+                link: pair.reference?.libraryId ? "library-id" : "unlinked",
+                library: pair.reference
+                    ? {
+                        id: pair.reference.libraryId,
+                        title: pair.reference.extractedTitle,
+                        author: pair.reference.extractedAuthor,
+                        year: pair.reference.extractedYear,
+                        doi: pair.reference.extractedDOI,
+                        journal: pair.reference.journal,
+                        abstract: pair.reference.abstract,
+                    }
+                    : null,
+                database: result?.foundPaper
+                    ? {
+                        name: result.foundPaper.database,
+                        title: result.foundPaper.title,
+                        year: result.foundPaper.year,
+                        authors: result.foundPaper.authors,
+                        url: result.foundPaper.url,
+                        abstract: result.foundPaper.abstract,
+                    }
+                    : null,
+                status: result?.status || "UNVERIFIED",
+                similarity: result?.similarity ?? null,
+                notes: result?.issues || [],
+                message: result?.message || "",
+                otherHits: result?.suggestedMatches || [],
+            };
+        });
 
         // --- NEW V2 METRICS ---
         const startTime = Date.now();
@@ -226,59 +291,141 @@ export const VerificationStage: AuditPipelineStage = {
 
         const urlRegex = /https?:\/\/[^\s$.?#].[^\s]*/gi;
 
-        formattedRefs.forEach((ref, index) => {
-            const sourceText = ref.rawText;
+        bibliography.forEach((ref, index) => {
+            const sourceText = ref.text;
             const hasDoi = !!CitationMatcher.extractDOI(sourceText);
             const urls = sourceText.match(urlRegex);
 
-            // Simple validation: if verified by DB, it's peer-reviewed
-            const isVerified = verificationResults.some(r => r.referenceIndex === index && r.status === 'VERIFIED');
+            const isVerified = verificationResults.some(
+                (r) => r.referenceIndex === index && r.status === "VERIFIED",
+            );
 
             if (isVerified || hasDoi) {
                 peerReviewed++;
             } else if (urls && urls.length > 0) {
                 webSources++;
-                // Check if URL looks broken (e.g. "http://abc")
                 urls.forEach((u: string) => {
-                    if (u.length < 10 || !u.includes('.')) invalidUrls++;
+                    if (u.length < 10 || !u.includes(".")) invalidUrls++;
                 });
             } else {
                 unknownSources++;
             }
         });
 
-        // 4. Score Breakdown & Penalties (Proportional to document size)
-        //
-        // Strategy: Each error is penalised as a fraction of the total citation pool.
-        // This prevents a single error on a large document from swinging the score 25 pts.
-        // Base penalty per citation type is divided by Math.max(1, totalCitations) to keep
-        // jumps realistic. Small decimal precision makes changes feel incremental and honest.
+        // Provisional score — ScoreStage recomputes after later stages fold in.
+        const checked = confirmed + unsupported + mismatches + notFound + retracted + fabricationSignals;
+        job.report!.verificationCoverage = { checked, total: citations.length };
+        if (providerIssues > 0 || checked === 0) job.report!.partial = true;
 
         const totalCitations = Math.max(1, citations.length);
         const totalBib = Math.max(1, bibliography.length);
 
-        // Proportional per-item penalties scaled to document size
-        // Max impact of unverified = 8 pts each, capped at 40% total impact
-        const unverifiedPenaltyEach = Math.min(8, (60 / totalCitations));
-        const brokenPenaltyEach = Math.min(5, (30 / totalCitations));
-        const uncitedPenaltyEach = Math.min(2, (10 / totalBib));
-        const dupPenaltyEach = Math.min(3, (15 / totalBib));
+        const notFoundPenaltyEach = Math.min(8, 60 / totalCitations);
+        const mismatchPenaltyEach = Math.min(5, 30 / totalCitations);
+        const retractedPenaltyEach = Math.min(12, 80 / totalCitations);
+        const fabricationPenaltyEach = Math.min(15, 90 / totalCitations);
+        const uncitedPenaltyEach = Math.min(2, 10 / totalBib);
+        const dupPenaltyEach = Math.min(3, 15 / totalBib);
         const urlPenaltyEach = 2.5;
+        // Provider outages: 0 integrity penalty (explainable row only)
 
-        const penalties: Array<{ id: string; label: string; count: number; penalty: number; impact: AuditIssueCategory | string }> = [
-            { id: 'unverified', label: 'Unverified Sources', count: hallucinations, penalty: parseFloat((hallucinations * unverifiedPenaltyEach).toFixed(2)), impact: 'CRITICAL' },
-            { id: 'unmatched', label: 'Broken References', count: brokenCitations - hallucinations, penalty: parseFloat(((brokenCitations - hallucinations) * brokenPenaltyEach).toFixed(2)), impact: 'MAJOR' },
-            { id: 'uncited', label: 'Uncited Bibliography Entries', count: uncitedEntries.length, penalty: parseFloat((uncitedEntries.length * uncitedPenaltyEach).toFixed(2)), impact: 'MINOR' },
-            { id: 'duplicates', label: 'Duplicate References', count: duplicates.length, penalty: parseFloat((duplicates.length * dupPenaltyEach).toFixed(2)), impact: 'MINOR' },
-            { id: 'invalid_urls', label: 'Invalid/Broken URLs', count: invalidUrls, penalty: parseFloat((invalidUrls * urlPenaltyEach).toFixed(2)), impact: 'MAJOR' }
+        const unmatchedCount = Math.max(
+            0,
+            brokenCitations - notFound - mismatches - retracted - fabricationSignals,
+        );
+
+        const penalties: Array<{
+            id: string;
+            label: string;
+            count: number;
+            penalty: number;
+            impact: AuditIssueCategory | string;
+        }> = [
+            {
+                id: "fabrication",
+                label: "Potential Fabrication Signals",
+                count: fabricationSignals,
+                penalty: parseFloat((fabricationSignals * fabricationPenaltyEach).toFixed(2)),
+                impact: "CRITICAL",
+            },
+            {
+                id: "retracted",
+                label: "Retracted Sources",
+                count: retracted,
+                penalty: parseFloat((retracted * retractedPenaltyEach).toFixed(2)),
+                impact: "CRITICAL",
+            },
+            {
+                id: "not_found",
+                label: "Sources Not Found",
+                count: notFound,
+                penalty: parseFloat((notFound * notFoundPenaltyEach).toFixed(2)),
+                impact: "CRITICAL",
+            },
+            {
+                id: "metadata_mismatch",
+                label: "Metadata Mismatches",
+                count: mismatches,
+                penalty: parseFloat((mismatches * mismatchPenaltyEach).toFixed(2)),
+                impact: "MAJOR",
+            },
+            {
+                id: "unmatched",
+                label: "Broken / Unlinked References",
+                count: unmatchedCount,
+                penalty: parseFloat((unmatchedCount * mismatchPenaltyEach).toFixed(2)),
+                impact: "MAJOR",
+            },
+            {
+                id: "uncited",
+                label: "Uncited Bibliography Entries",
+                count: uncitedEntries.length,
+                penalty: parseFloat((uncitedEntries.length * uncitedPenaltyEach).toFixed(2)),
+                impact: "MINOR",
+            },
+            {
+                id: "duplicates",
+                label: "Duplicate References",
+                count: duplicates.length,
+                penalty: parseFloat((duplicates.length * dupPenaltyEach).toFixed(2)),
+                impact: "MINOR",
+            },
+            {
+                id: "invalid_urls",
+                label: "Invalid/Broken URLs",
+                count: invalidUrls,
+                penalty: parseFloat((invalidUrls * urlPenaltyEach).toFixed(2)),
+                impact: "MAJOR",
+            },
+            {
+                id: "provider_issues",
+                label: "Provider / Rate-Limit Issues (no score impact)",
+                count: providerIssues,
+                penalty: 0,
+                impact: "INFO",
+            },
+            {
+                id: "insufficient",
+                label: "Insufficient Evidence",
+                count: insufficient,
+                penalty: parseFloat((insufficient * Math.min(2, 10 / totalCitations)).toFixed(2)),
+                impact: "MINOR",
+            },
         ];
 
-        const totalPenalty = penalties.reduce((sum, p) => sum + p.penalty, 0);
-        // Round to 2 decimal places and never go below 0
-        let integrityIndex = parseFloat(Math.max(0, 100 - totalPenalty).toFixed(2));
+        // Keep legacy id for older UIs
+        penalties.push({
+            id: "unverified",
+            label: "Unverified Sources (legacy)",
+            count: hallucinations,
+            penalty: 0,
+            impact: "CRITICAL",
+        });
 
-        // Map issues with categories
-        duplicates.forEach(dup => {
+        const totalPenalty = penalties.reduce((sum, p) => sum + p.penalty, 0);
+        const integrityIndex = parseFloat(Math.max(0, 100 - totalPenalty).toFixed(2));
+
+        duplicates.forEach((dup) => {
             job.report!.issues.push({
                 id: uuidv4(),
                 category: "DUPLICATES",
@@ -286,11 +433,12 @@ export const VerificationStage: AuditPipelineStage = {
                 severity: "MINOR",
                 message: `Duplicate entries found in bibliography. Entry #${dup.index1 + 1} and #${dup.index2 + 1} appear identical.`,
                 suggestedFix: "Merge these entries into a single bibliography item.",
-                autoFixAvailable: true
+                autoFixAvailable: true,
+                action: "REMOVE",
             });
         });
 
-        uncitedEntries.forEach(entry => {
+        uncitedEntries.forEach((entry) => {
             const shortRef = entry.text.substring(0, 50) + "...";
             job.report!.issues.push({
                 id: uuidv4(),
@@ -299,16 +447,21 @@ export const VerificationStage: AuditPipelineStage = {
                 severity: "MINOR",
                 message: `Reference "${shortRef}" is listed in the bibliography but never cited in the text.`,
                 suggestedFix: "Remove this reference if it's not used, or add an in-text citation.",
-                autoFixAvailable: true
+                autoFixAvailable: true,
+                action: "REMOVE",
+                citationText: entry.text,
             });
         });
 
-        // Add categories to existing issues
         job.report!.issues.forEach((issue) => {
             if (!issue.category) {
-                if (issue.type === 'UNVERIFIED_SOURCE') issue.category = 'VERIFICATION';
-                else if (issue.type === 'BROKEN_REFERENCE') issue.category = 'MAPPING';
-                else issue.category = 'FORMATTING';
+                if (issue.type === "UNVERIFIED_SOURCE" || issue.type === "POTENTIAL_FABRICATION") {
+                    issue.category = "VERIFICATION";
+                } else if (issue.type === "BROKEN_REFERENCE") {
+                    issue.category = "MAPPING";
+                } else {
+                    issue.category = "FORMATTING";
+                }
             }
         });
 
@@ -319,20 +472,22 @@ export const VerificationStage: AuditPipelineStage = {
         job.report!.summary = {
             totalInTextCitations: citations.length,
             uniqueBibliographyEntries: bibliography.length,
-            brokenCitations: brokenCitations,
+            brokenCitations,
             uncitedReferences: uncitedEntries.length,
             duplicatesDetected: duplicates.length,
-            invalidUrls: invalidUrls,
+            invalidUrls,
             formattingErrors: 0,
             complianceScore: integrityIndex,
             sourceHealth: {
                 peerReviewed,
                 web: webSources,
-                unknown: unknownSources
+                unknown: unknownSources,
             },
-            auditTime: auditDuration
+            auditTime: auditDuration,
         };
 
-        console.log(`[Stage] DB_VERIFICATION: Hallucinations: ${hallucinations}, Verified: ${confirmed}, Score: ${integrityIndex}/100. Duration: ${auditDuration}`);
+        console.log(
+            `[Stage] DB_VERIFICATION: NotFound=${notFound}, Fabrication=${fabricationSignals}, Retracted=${retracted}, Provider=${providerIssues}, Verified=${confirmed}, Score=${integrityIndex}/100. Duration=${auditDuration}`,
+        );
     }
 };

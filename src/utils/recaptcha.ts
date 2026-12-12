@@ -8,6 +8,29 @@ export interface RecaptchaResponse {
   message?: string;
 }
 
+const SITEVERIFY_TIMEOUT_MS = 5000;
+
+/**
+ * POST to Google siteverify with a hard timeout so a slow/hung Google
+ * response fails fast instead of stalling the login request. The race
+ * attaches handlers to both promises, so the loser never surfaces as an
+ * unhandled rejection.
+ */
+function siteVerify(url: string): Promise<any> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("reCAPTCHA siteverify timed out")),
+      SITEVERIFY_TIMEOUT_MS,
+    );
+  });
+  return Promise.race([fetch(url, { method: "POST" }), timeout]).finally(
+    () => {
+      if (timer) clearTimeout(timer);
+    },
+  );
+}
+
 /**
  * Verifies a reCAPTCHA v3 token with Google
  * @param token The token from the frontend
@@ -30,7 +53,7 @@ export async function verifyRecaptcha(
 
     // Try verifying with the primary v3 secret first
     let verifyUrl = `https://www.google.com/recaptcha/api/siteverify?secret=${v3Secret || v2Secret}&response=${token}`;
-    let response = await fetch(verifyUrl, { method: "POST" });
+    let response = await siteVerify(verifyUrl);
 
     if (!response.ok) {
       console.error("[reCAPTCHA] Verification request failed:", response.status);
@@ -44,7 +67,7 @@ export async function verifyRecaptcha(
     if (!data.success && v3Secret && v2Secret) {
       console.log("[reCAPTCHA] Primary key failed, trying secondary key...");
       verifyUrl = `https://www.google.com/recaptcha/api/siteverify?secret=${v2Secret}&response=${token}`;
-      response = await fetch(verifyUrl, { method: "POST" });
+      response = await siteVerify(verifyUrl);
 
       if (!response.ok) {
         console.error("[reCAPTCHA] Secondary verification request failed:", response.status);

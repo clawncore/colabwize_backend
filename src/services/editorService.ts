@@ -653,148 +653,57 @@ export class EditorService {
         );
       }
 
-      // Start a transaction to optimize database operations
-      const result = await prisma.$transaction(async (tx: any) => {
-        // Check if content has actually changed before updating
-        const existingProject = await tx.project.findUnique({
-          where: { id: projectId },
-          select: {
-            content: true,
-            title: true,
-            word_count: true,
-            updated_at: true, // Include updated_at for optimistic locking
-          },
-        });
-
-        // Only update if content, title, or word count has changed substantially
-        const existingContentStr = JSON.stringify(existingProject?.content);
-        const newContentStr = JSON.stringify(validatedContent);
-        const contentChanged = existingContentStr !== newContentStr;
-
-        // Check for substantial content changes (more than 2000 characters difference to reduce false positives)
-        // This prevents unnecessary saves for minor formatting changes while still catching real content updates
-        const contentLengthDiff = Math.abs(
-          existingContentStr?.length - newContentStr?.length,
-        );
-        const substantialContentChange = contentLengthDiff > 0; // Changed from 50 to 0 to prevent data loss on small edits
-        const titleChanged =
-          title !== undefined && existingProject?.title !== title;
-        const wordCountChanged =
-          wordCount !== undefined && existingProject?.word_count !== wordCount;
-
-        let updatedProject;
-        // Only update for substantial changes or metadata changes
-        if (
-          (contentChanged && substantialContentChange) ||
-          titleChanged ||
-          wordCountChanged
-        ) {
-          try {
-            // Update project with new content using optimistic locking
-            updatedProject = await tx.project.update({
-              where: {
-                id: projectId,
-                user_id: userId,
-                updated_at: existingProject?.updated_at, // Optimistic locking condition using updated_at
-              },
-              data: {
-                content: contentChanged ? validatedContent : undefined,
-                title: titleChanged ? title : undefined,
-                word_count: wordCountChanged ? wordCount : undefined,
-                updated_at: new Date(),
-              },
-              select: {
-                id: true,
-                title: true,
-                content: true,
-                word_count: true,
-                updated_at: true,
-                citation_style: true,
-              },
-            });
-          } catch (updateError) {
-            // Handle concurrency conflict - another save happened meanwhile
-            logger.warn(
-              "Concurrency conflict detected during save, fetching latest version",
-              {
-                projectId,
-                userId,
-                error: updateError,
-              },
-            );
-
-            // Fetch the latest version to return current state
-            updatedProject = await tx.project.findUnique({
-              where: {
-                id: projectId,
-                user_id: userId,
-              },
-              select: {
-                id: true,
-                title: true,
-                content: true,
-                word_count: true,
-                updated_at: true,
-                citation_style: true,
-              },
-            });
-
-            // Add a flag to indicate this was a conflict resolution
-            if (updatedProject) {
-              (updatedProject as any)._conflictResolved = true;
-            }
-          }
-
-          // Only track editor activity for genuine user interactions, not system operations
-          if (!isSystemOperation) {
-            // Track editor activity (batch this operation)
-            setImmediate(async () => {
-              try {
-                await prisma.$transaction(async (tx: any) => {
-                  // Track editor activity (batch this operation)
-                  await this.trackEditorActivity(
-                    userId,
-                    projectId,
-                    "save",
-                    {
-                      projectId,
-                      contentChanged,
-                      titleChanged,
-                      wordCountChanged,
-                    },
-                    tx,
-                  );
-
-                  // Track editor event for analytics
-                  await this.trackEditorEvent(
-                    userId,
-                    projectId,
-                    "document_save",
-                    {
-                      contentChanged,
-                      titleChanged,
-                      wordCountChanged,
-                      wordCount: wordCount || existingProject?.word_count || 0,
-                    },
-                  );
-                });
-              } catch (activityError) {
-                logger.error("Error tracking editor activity", {
-                  error: activityError,
-                  projectId,
-                  userId,
-                });
-              }
-            });
-          }
-        } else {
-          // No substantial changes, return existing project data
-          updatedProject = existingProject;
-          updatedProject.id = projectId; // Add the id since it's not in the select
-        }
-
-        return updatedProject;
+      // Write the manuscript. Do not read it back to compare: that SELECT is
+      // the egress, and the client already decided the body changed.
+      const stored = await prisma.project.updateMany({
+        where: { id: projectId, user_id: userId },
+        data: {
+          content: validatedContent,
+          ...(title !== undefined ? { title } : {}),
+          ...(wordCount !== undefined ? { word_count: wordCount } : {}),
+          updated_at: new Date(),
+        },
       });
+
+      if (stored.count === 0) {
+        throw new Error("Project not found or access denied");
+      }
+
+      const result = await prisma.project.findUnique({
+        where: { id: projectId },
+        select: {
+          id: true,
+          title: true,
+          word_count: true,
+          updated_at: true,
+          citation_style: true,
+        },
+      });
+
+      if (!isSystemOperation) {
+        setImmediate(async () => {
+          try {
+            await this.trackEditorActivity(userId, projectId, "save", {
+              projectId,
+              contentChanged: true,
+              titleChanged: title !== undefined,
+              wordCountChanged: wordCount !== undefined,
+            });
+            await this.trackEditorEvent(userId, projectId, "document_save", {
+              contentChanged: true,
+              titleChanged: title !== undefined,
+              wordCountChanged: wordCount !== undefined,
+              wordCount: wordCount || result?.word_count || 0,
+            });
+          } catch (activityError) {
+            logger.error("Error tracking editor activity", {
+              error: activityError,
+              projectId,
+              userId,
+            });
+          }
+        });
+      }
 
       // Return the result with a flag indicating if it was a conflict resolution
       return {
@@ -1603,28 +1512,49 @@ export class EditorService {
     try {
       const prismaClient = tx || prisma;
 
-      // Get the latest version for this project
-      const latestVersion = await prismaClient.documentVersion.findFirst({
+      // Timestamps and word count first. The previous snapshot's JSON is only
+      // read when a gate can actually fire.
+      const latestMeta = await prismaClient.documentVersion.findFirst({
         where: { project_id: projectId },
         orderBy: { created_at: "desc" },
+        select: { id: true, created_at: true, word_count: true },
       });
 
-      // If no previous version exists, create one
-      if (!latestVersion) {
+      if (!latestMeta) {
         return true;
       }
 
-      // Dual-threshold approach:
-      // 1. Time-based threshold: Create new version if more than 1 hour has passed
       const timeThreshold = 60 * 60 * 1000; // 1 hour in milliseconds
       const timeSinceLastVersion =
-        Date.now() - new Date(latestVersion.created_at).getTime();
+        Date.now() - new Date(latestMeta.created_at).getTime();
+
+      let wordCountIncreasedSignificantly = false;
+      if (wordCount !== undefined && latestMeta.word_count !== null) {
+        wordCountIncreasedSignificantly =
+          Math.abs(wordCount - latestMeta.word_count) >= 200;
+      }
+
+      if (
+        !wordCountIncreasedSignificantly &&
+        timeSinceLastVersion <= timeThreshold
+      ) {
+        return false;
+      }
+
+      if (!content) {
+        return wordCountIncreasedSignificantly;
+      }
+
+      const latestVersion = await prismaClient.documentVersion.findUnique({
+        where: { id: latestMeta.id },
+        select: { content: true, word_count: true },
+      });
 
       // 2. Content change threshold: Create new version if significant content changes
       let contentChangedSignificantly = false;
       let contentChangedAtAll = false;
 
-      if (content && latestVersion.content) {
+      if (content && latestVersion?.content) {
         const currentContentStr = JSON.stringify(content);
         const previousContentStr = JSON.stringify(latestVersion.content);
 
@@ -1662,15 +1592,6 @@ export class EditorService {
             }
           }
         }
-      }
-
-      // 3. Word count threshold: Create new version if word count increased by 200+
-      let wordCountIncreasedSignificantly = false;
-      if (wordCount !== undefined && latestVersion.word_count !== null) {
-        const wordCountDifference = Math.abs(
-          wordCount - latestVersion.word_count,
-        );
-        wordCountIncreasedSignificantly = wordCountDifference >= 200;
       }
 
       // Create new version if:
@@ -1725,6 +1646,7 @@ export class EditorService {
       // Get the project to ensure it exists and belongs to the user
       const project = await prismaClient.project.findUnique({
         where: { id: projectId },
+        select: { id: true, title: true, workspace_id: true },
       });
 
       if (!project) {
@@ -1735,6 +1657,7 @@ export class EditorService {
       const latestVersion = await prismaClient.documentVersion.findFirst({
         where: { project_id: projectId },
         orderBy: { version: "desc" },
+        select: { version: true },
       });
 
       const nextVersionNumber = latestVersion ? latestVersion.version + 1 : 1;
@@ -1807,6 +1730,7 @@ export class EditorService {
             },
           ],
         },
+        select: { id: true },
       });
 
       if (!project) {
@@ -1873,15 +1797,23 @@ export class EditorService {
             },
           ],
         },
+        select: { id: true, title: true, workspace_id: true },
       });
 
       if (!project) {
         throw new Error("Project not found or access denied");
       }
 
-      // Get the specific version to restore
+      // Get the specific version to restore. This is the one justified read
+      // of a snapshot: the caller asked to put this body back.
       const versionToRestore = await prisma.documentVersion.findUnique({
         where: { id: versionId },
+        select: {
+          id: true,
+          project_id: true,
+          content: true,
+          word_count: true,
+        },
       });
 
       if (!versionToRestore || versionToRestore.project_id !== projectId) {
@@ -1892,23 +1824,16 @@ export class EditorService {
       const updatedProject = await prisma.project.update({
         where: { id: projectId },
         data: {
-          content: versionToRestore.content,
+          content: versionToRestore.content as any,
           word_count: versionToRestore.word_count,
           updated_at: new Date(),
         },
-        include: {
-          user: true,
-          collaborators: {
-            include: {
-              user: {
-                select: {
-                  id: true,
-                  email: true,
-                  full_name: true,
-                },
-              },
-            },
-          },
+        select: {
+          id: true,
+          title: true,
+          word_count: true,
+          updated_at: true,
+          workspace_id: true,
         },
       });
 
@@ -1940,7 +1865,12 @@ export class EditorService {
         },
       );
 
-      return updatedProject;
+      // Hand back the snapshot already in memory. Selecting it again on the
+      // project update would read the manuscript out of Postgres a second time.
+      return {
+        ...updatedProject,
+        content: versionToRestore.content,
+      };
     } catch (error) {
       logger.error("Error restoring document version:", error);
       throw error;

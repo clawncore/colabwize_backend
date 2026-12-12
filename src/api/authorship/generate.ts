@@ -1,8 +1,10 @@
+import { AUTHORSHIP_SCORING_VERSION, createAuthorshipReceipt, hashCertificateJson, hashCertificatePdf, hasAuthorshipReceiptKey } from "../../services/authorshipReceipt";
 import { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import { getSupabaseClient } from "../../lib/supabase/client";
 import { AuthorshipCertificateGenerator } from "../../services/authorshipCertificateGenerator";
 import { AuthorshipConfidenceService } from "../../services/authorshipConfidenceService";
+import { AuthorshipEvidenceService } from "../../services/authorshipEvidenceService";
 import { SubscriptionService } from "../../services/subscriptionService";
 import { randomUUID } from "crypto";
 import { SecretsService } from "../../services/secrets-service";
@@ -55,21 +57,30 @@ export const generateCertificate = async (req: Request, res: Response) => {
     // Get Project and User details
     const project = await prisma.project.findUnique({
       where: { id: projectId },
+      select: { user_id: true, title: true, content: true, word_count: true, updated_at: true },
     });
 
     // Check if project exists and belongs to user (or user is collaborator)
     if (!project) {
       return res.status(404).json({ error: "Project not found" });
     }
-    // Simple ownership check for MVP
     if (project.user_id !== user.id) {
-      // Ideally check collaborators too, but for strict MVP ownership is safer
-      return res.status(403).json({ error: "Unauthorized access to project" });
+      const allowed = await AuthorshipEvidenceService.userCanAccessProject(projectId, user.id);
+      if (!allowed) {
+        return res.status(403).json({ error: "Unauthorized access to project" });
+      }
     }
 
     const prismaUser = await prisma.user.findUnique({ where: { id: user.id } });
     if (!prismaUser) {
       return res.status(404).json({ error: "User profile not found" });
+    }
+
+    if (!hasAuthorshipReceiptKey()) {
+      return res.status(503).json({
+        error: "Certificate issuance is unavailable until the issuer seal is configured.",
+        code: "CERTIFICATE_SEAL_UNAVAILABLE",
+      });
     }
 
     // Fetch plan details for metadata and watermark logic
@@ -88,18 +99,28 @@ export const generateCertificate = async (req: Request, res: Response) => {
         undefined,
         async () => {
           // Generate Certificate HTML (reuse for both PDF and preview)
-          const stats = await import("../../services/authorshipReportService.js").then(
-            (m) =>
-              m.AuthorshipReportService.generateAuthorshipReport(projectId, user.id)
-          );
           const confidenceReport = await AuthorshipConfidenceService.generateProjectReport(
             projectId,
             user.id
           );
+          const observed = confidenceReport.observed;
+          const stats = {
+            totalTimeInvestedMinutes: observed?.writingMinutes ?? 0,
+            manualEditsCount: observed?.serverEditCount ?? 0,
+            aiAssistedPercentage: observed?.aiSharePercent ?? 0,
+            totalCharacterChanges: observed?.characterChanges ?? 0,
+            wordCount: project.word_count,
+          };
+          const certificateId = randomUUID();
+          const issuedAt = new Date().toISOString();
+          const recipient = prismaUser.full_name || "ColabWize User";
+          const projectTitle = project.title || "Untitled Project";
+          const revisionSha256 = hashCertificateJson(project.content);
           const frontendUrl = await SecretsService.getFrontendUrl();
+          const verificationUrl = `${frontendUrl.replace(/\/$/, "")}/verify/${certificateId}`;
           const qrCodeDataUrl = includeQRCode
             ? await import("qrcode").then((qr) =>
-              qr.default.toDataURL(`${frontendUrl}/verify/${projectId}`, {
+              qr.default.toDataURL(verificationUrl, {
                 errorCorrectionLevel: "H",
                 margin: 1,
                 width: 200,
@@ -112,12 +133,14 @@ export const generateCertificate = async (req: Request, res: Response) => {
           const html = await AuthorshipCertificateGenerator.generateCertificateHTML(
             {
               projectId,
+              certificateId,
               userId: user.id,
-              userName: prismaUser.full_name || "ColabWize User",
-              projectTitle: project.title || "Untitled Project",
+              userName: recipient,
+              projectTitle,
+              revisionSha256,
               certificateType,
               includeQRCode,
-              verificationUrl: `${frontendUrl}/verify/${projectId}`,
+              verificationUrl: verificationUrl,
               watermark: limits.watermark,
               confidenceReport,
             },
@@ -127,6 +150,20 @@ export const generateCertificate = async (req: Request, res: Response) => {
 
           // Generate PDF from HTML
           const buffer = await AuthorshipCertificateGenerator.convertHTMLToPDF(html);
+
+          const issuedReceipt = createAuthorshipReceipt({
+            version: 1,
+            certificateId,
+            issuedAt,
+            recipient,
+            projectTitle,
+            wordCount: project.word_count ?? 0,
+            revisionSha256,
+            revisionSavedAt: project.updated_at?.toISOString() ?? null,
+            scoringVersion: AUTHORSHIP_SCORING_VERSION,
+            reportSha256: hashCertificateJson(confidenceReport),
+            pdfSha256: hashCertificatePdf(buffer),
+          });
 
           // Generate preview image from same HTML
           const previewBuffer =
@@ -174,7 +211,9 @@ export const generateCertificate = async (req: Request, res: Response) => {
 
           // Create Certificate Record with preview URL
           await prisma.certificate.create({
+            select: { id: true },
             data: {
+              id: certificateId,
               user_id: user.id,
               project_id: projectId,
               title: `${certificateType} Certificate - ${project.title}`,
@@ -184,20 +223,11 @@ export const generateCertificate = async (req: Request, res: Response) => {
               status: "completed",
               certificate_type: certificateType,
               metadata: {
-                generated_at: new Date().toISOString(),
+                generated_at: issuedAt,
+                issuedReceipt,
                 plan_at_generation: plan,
                 previewUrl: previewPublicUrl, // Public URL for frontend display
-                confidenceReport: {
-                  overallReliability: confidenceReport.overallReliability.label,
-                  overallReliabilityScore: confidenceReport.overallReliability.score,
-                  attributionConfidence: confidenceReport.attributionConfidence.score,
-                  contributionConfidence: confidenceReport.contributionConfidence.score,
-                  collaborationClarity: confidenceReport.collaborationClarity.score,
-                  evidenceCompleteness: confidenceReport.evidenceCompleteness.score,
-                  aiTransparency: confidenceReport.aiAssistanceTransparency.score,
-                  anomalyRisk: confidenceReport.anomalyRisk.score,
-                  evidenceSummary: confidenceReport.evidenceSummary,
-                },
+                issuedReport: confidenceReport,
               },
             },
           });

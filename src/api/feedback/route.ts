@@ -351,6 +351,7 @@ router.post("/:id/comments", async (req, res) => {
         message: "Access denied",
       });
     }
+    if (error.message === "Feedback not found") return res.status(404).json({ success: false, message: "Feedback not found" });
 
     logger.error("Error adding feedback comment:", error);
     return res.status(500).json({
@@ -392,6 +393,7 @@ router.get("/:id/comments", async (req, res) => {
         message: "Access denied",
       });
     }
+    if (error.message === "Feedback not found") return res.status(404).json({ success: false, message: "Feedback not found" });
 
     logger.error("Error fetching feedback comments:", error);
     return res.status(500).json({

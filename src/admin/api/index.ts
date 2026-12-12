@@ -60,6 +60,21 @@ router.get("/presence/online", async (req, res) => {
 router.use(isPlatformAdmin);
 router.use(adminOperationRateLimiter);
 
+router.get("/email/unsubscribed", async (_req, res) => {
+  try {
+    const users = await prisma.user.findMany({
+      where: { unsubscribed_from_marketing: true },
+      select: { id: true, email: true, full_name: true, created_at: true },
+      orderBy: { created_at: "desc" },
+      take: 500,
+    });
+    return res.json({ success: true, users });
+  } catch (error) {
+    logger.error("Could not load unsubscribed users", { error });
+    return res.status(500).json({ success: false, message: "Could not load unsubscribed users" });
+  }
+});
+
 /**
  * @route   POST /api/admin/email/send
  * @desc    Send an individual email
@@ -1965,6 +1980,8 @@ router.delete("/blogs/:id", async (req, res) => {
 // Google Analytics 4 & Third-party Integrations
 // integrationsRouter must come first so GA4 routes are matched before analyticsRouter
 router.use("/analytics", integrationsRouter);
+// The integrations screen uses this prefix; retain analytics URLs for existing consumers.
+router.use("/integrations", integrationsRouter);
 router.use("/analytics", analyticsRouter);
 
 export default router;

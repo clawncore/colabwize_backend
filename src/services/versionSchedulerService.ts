@@ -47,6 +47,9 @@ class VersionSchedulerService {
       const now = new Date();
 
       // Find all enabled schedules that are due
+      // Metadata only. The manuscript is loaded later, and only for a schedule
+      // that is actually due. Including the project here pulled projects.content
+      // (and the whole user row) out of Postgres on every tick.
       const dueSchedules = await prisma.versionSchedule.findMany({
         where: {
           enabled: true,
@@ -54,16 +57,18 @@ class VersionSchedulerService {
             lte: now,
           },
         },
-        include: {
+        select: {
+          id: true,
+          project_id: true,
+          frequency: true,
           project: {
-            include: {
-              user: true,
-            },
+            select: { user_id: true },
           },
         },
       });
 
       if (dueSchedules.length === 0) {
+        await this.processDefaultSchedules();
         return;
       }
 
@@ -92,6 +97,9 @@ class VersionSchedulerService {
       // Find projects updated in the last 12 hours that don't have explicit schedules
       const activeThreshold = new Date(now.getTime() - 12 * 60 * 60 * 1000);
 
+      // The 60-second sweep must not read projects.content or the version
+      // snapshot. Those columns are the egress. Timestamps and word count are
+      // enough to decide whether an hourly snapshot is due.
       const projectsToProcess = await prisma.project.findMany({
         where: {
           updated_at: {
@@ -101,12 +109,20 @@ class VersionSchedulerService {
             none: {}, // No explicit schedules set
           },
         },
-        include: {
+        select: {
+          id: true,
+          user_id: true,
+          word_count: true,
+          updated_at: true,
           document_versions: {
             orderBy: {
               created_at: "desc",
             },
             take: 1,
+            select: {
+              created_at: true,
+              word_count: true,
+            },
           },
         },
       });
@@ -137,12 +153,20 @@ class VersionSchedulerService {
             continue;
           }
 
-          // Double check with shouldCreateNewVersion (which does deeper content analysis)
+          // One manuscript read, and only because this project is actually due.
+          const body = await prisma.project.findUnique({
+            where: { id: project.id },
+            select: { content: true, word_count: true },
+          });
+          if (!body) {
+            continue;
+          }
+
           const shouldCreate = await EditorService.shouldCreateNewVersion(
             project.id,
             null,
-            project.word_count,
-            project.content
+            body.word_count,
+            body.content
           );
 
           if (shouldCreate) {
@@ -152,8 +176,8 @@ class VersionSchedulerService {
             await EditorService.createDocumentVersion(
               project.id,
               project.user_id,
-              project.content || {},
-              project.word_count || 0
+              body.content || {},
+              body.word_count || 0
             );
           }
         } catch (error) {

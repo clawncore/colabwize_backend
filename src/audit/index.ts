@@ -1,5 +1,6 @@
 import express, { Request, Response } from "express";
-import { startAudit, getJobState } from "./pipeline";
+import { startAudit, getJobState, resolveJobState } from "./pipeline";
+import { loadLatestAuditJob } from "./persistence";
 import { createClient } from "@supabase/supabase-js";
 import { BillingGateway, BillingError } from "../billing/BillingGateway";
 import { authenticateExpressRequest } from "../middleware/auth";
@@ -30,32 +31,37 @@ router.post("/start", authenticateExpressRequest, async (req, res) => {
             return res.status(400).json({ success: false, error: "Missing documentId, projectId, or docState fields" });
         }
 
-        // Reserve billing quota before starting the background job. The audit is
-        // an async job, so we hold + confirm immediately when we accept it for
-        // billing. If the audit later fails in the pipeline, the reconciliation
-        // job will catch the orphaned CONSUMED event.
+        let eventId: string;
         try {
             const hold = await BillingGateway.hold(userId, "citation_audit");
-            await BillingGateway.confirm(hold.eventId);
-        } catch (billingError: any) {
+            eventId = hold.eventId;
+        } catch (billingError: unknown) {
             if (billingError instanceof BillingError) {
                 const status = billingError.code === "INSUFFICIENT_CREDITS" ? 402 : 403;
                 return res.status(status).json({
                     success: false,
                     message: billingError.message,
                     code: billingError.code,
-                
-        ...billingError.data,
-    });
+                    ...billingError.data,
+                });
             }
-            // Non-billing error from hold (e.g. DB issue) — log but allow the
-            // feature to run so billing infrastructure doesn't block the audit.
-            console.error("[AuditEngine] Billing hold failed, proceeding:", billingError.message);
+            const message = billingError instanceof Error ? billingError.message : "Billing hold failed";
+            console.error("[AuditEngine] Billing hold failed:", message);
+            return res.status(503).json({ success: false, error: "Citation audit billing is temporarily unavailable." });
         }
 
-        const auditId = startAudit(String(documentId), String(projectId), docState, typeof style === "string" ? style : "APA", userId);
+        const auditId = startAudit(
+            String(documentId),
+            String(projectId),
+            docState,
+            typeof style === "string" ? style : "APA",
+            userId,
+            {
+                confirm: () => BillingGateway.confirm(eventId),
+                release: () => BillingGateway.release(eventId, "Citation audit did not produce a complete report"),
+            },
+        );
         return res.status(202).json({ success: true, data: { auditId }, message: "Audit background job queued." });
-
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : "Audit start failed";
         console.error("[AuditEngine] Failed to start task:", error);
@@ -67,12 +73,12 @@ router.post("/start", authenticateExpressRequest, async (req, res) => {
  * GET /api/audit/progress/:auditId
  * Server-Sent Events (SSE) route to stream real-time progress.
  * Auth token arrives as ?token= query param since EventSource cannot set headers.
+ * Polls memory first, then persisted jobs (restart / resume safe).
  */
 router.get("/progress/:auditId", async (req, res) => {
     const { auditId } = req.params;
     const tokenParam = req.query.token as string | undefined;
 
-    // Supabase JWT verification — standard header auth can't be used with EventSource
     if (!tokenParam) {
         return res.status(401).json({ success: false, error: "Missing auth token" });
     }
@@ -80,7 +86,7 @@ router.get("/progress/:auditId", async (req, res) => {
     try {
         const supabase = createClient(
             process.env.SUPABASE_URL || "",
-            process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || ""
+            process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || "",
         );
         const { data, error } = await supabase.auth.getUser(tokenParam);
         if (error || !data.user) {
@@ -91,47 +97,67 @@ router.get("/progress/:auditId", async (req, res) => {
         return res.status(401).json({ success: false, error: "Token verification failed" });
     }
 
-    // SSE Headers
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Connection", "keep-alive");
     res.flushHeaders();
 
-    // Initial connected ping
     res.write("data: connected\n\n");
 
     let isClosed = false;
+    let missCount = 0;
+    const MAX_MISSES = 20; // ~5s of misses before giving up (250ms poll)
 
-    // Poll the job store at 100ms and flush to the client
-    const interval = setInterval(() => {
+    const emit = (job: NonNullable<Awaited<ReturnType<typeof resolveJobState>>>) => {
+        res.write(
+            `data: ${JSON.stringify({
+                auditId: job.auditId,
+                status: job.status,
+                progress: job.progress,
+                currentStage: job.currentStage,
+                error: job.error,
+                report: job.status === "COMPLETED" ? job.report : undefined,
+            })}\n\n`,
+        );
+    };
+
+    const poll = async () => {
         if (isClosed) return;
 
-        const job = getJobState(auditId);
+        try {
+            const job = await resolveJobState(auditId);
 
-        if (!job) {
-            res.write(`data: ${JSON.stringify({ error: "Job not found" })}\n\n`);
-            clearInterval(interval);
-            res.end();
-            return;
+            if (!job) {
+                // Brief grace for race between /start response and first persist.
+                missCount += 1;
+                if (missCount >= MAX_MISSES) {
+                    res.write(`data: ${JSON.stringify({ error: "Job not found" })}\n\n`);
+                    clearInterval(interval);
+                    res.end();
+                }
+                return;
+            }
+
+            missCount = 0;
+            emit(job);
+
+            if (job.status === "COMPLETED" || job.status === "FAILED") {
+                clearInterval(interval);
+                res.end();
+            }
+        } catch (pollError) {
+            console.error("[AuditSSE] Poll error:", pollError);
         }
+    };
 
-        res.write(`data: ${JSON.stringify({
-            auditId: job.auditId,
-            status: job.status,
-            progress: job.progress,
-            currentStage: job.currentStage,
-            error: job.error,
-            report: job.status === "COMPLETED" ? job.report : undefined
-        })}\n\n`);
+    const interval = setInterval(() => {
+        void poll();
+    }, 250);
 
-        if (job.status === "COMPLETED" || job.status === "FAILED") {
-            clearInterval(interval);
-            res.end();
-        }
-    }, 100);
+    // Immediate first poll
+    void poll();
 
-    // Cleanup on client disconnect
     req.on("close", () => {
         isClosed = true;
         clearInterval(interval);
@@ -140,10 +166,7 @@ router.get("/progress/:auditId", async (req, res) => {
 
 /**
  * GET /api/audit/job/:auditId
- * Returns the current in-memory job state when present, otherwise falls back to
- * the persisted AuditJob / AuditReport rows. This lets clients recover completed
- * audit results after a restart without requiring Redis or SSE resurrection.
- * Header auth (EventSource is not involved here).
+ * Memory first, then persisted job with real status/progress/error/report.
  */
 router.get("/job/:auditId", authenticateExpressRequest, async (req: Request, res: Response) => {
     try {
@@ -165,39 +188,8 @@ router.get("/job/:auditId", authenticateExpressRequest, async (req: Request, res
             });
         }
 
-        let report = null;
-        let source: "database" | "missing" = "missing";
-
-        try {
-            // Persistence may be unavailable locally; surface the missing state gracefully.
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            let prisma: any = null;
-            try {
-                // eslint-disable-next-line @typescript-eslint/no-var-requires
-                const { PrismaClient } = require("@prisma/client");
-                prisma = new PrismaClient({ log: ["error"] });
-            } catch {
-                prisma = null;
-            }
-
-            if (prisma) {
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const persistedJob: any = await prisma.auditJob.findUnique({
-                    where: { id: auditId },
-                    include: { report: { select: { report_json: true } } },
-                });
-                await prisma.$disconnect();
-
-                if (persistedJob) {
-                    report = persistedJob.report?.report_json ?? null;
-                    source = "database";
-                }
-            }
-        } catch {
-            // Persistence may be unavailable locally; surface the missing state gracefully.
-        }
-
-        if (source === "missing") {
+        const persisted = await resolveJobState(auditId);
+        if (!persisted) {
             return res.status(404).json({
                 success: false,
                 error: "Audit job not found in memory or persisted store",
@@ -207,18 +199,65 @@ router.get("/job/:auditId", authenticateExpressRequest, async (req: Request, res
         return res.json({
             success: true,
             data: {
-                auditId,
-                status: "COMPLETED",
-                progress: 100,
-                currentStage: "DONE",
-                error: null,
-                report,
-                source,
+                auditId: persisted.auditId,
+                status: persisted.status,
+                progress: persisted.progress,
+                currentStage: persisted.currentStage,
+                error: persisted.error ?? null,
+                report: persisted.report ?? null,
+                source: "database" as const,
             },
         });
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : "Failed to fetch audit job";
         console.error("[AuditEngine] GET /job failed:", error);
+        return res.status(500).json({ success: false, error: message });
+    }
+});
+
+/**
+ * GET /api/audit/latest?documentId=&projectId=
+ * Latest completed audit report for dashboard / resume.
+ */
+router.get("/latest", authenticateExpressRequest, async (req: Request, res: Response) => {
+    try {
+        const documentId = typeof req.query.documentId === "string" ? req.query.documentId : undefined;
+        const projectId = typeof req.query.projectId === "string" ? req.query.projectId : undefined;
+        const userId = (req as unknown as { user?: { id?: string } }).user?.id;
+
+        if (!documentId && !projectId) {
+            return res.status(400).json({
+                success: false,
+                error: "Provide documentId and/or projectId",
+            });
+        }
+
+        const job = await loadLatestAuditJob({ documentId, projectId, userId });
+        if (!job) {
+            return res.status(404).json({
+                success: false,
+                error: "No completed audit found",
+            });
+        }
+
+        return res.json({
+            success: true,
+            data: {
+                auditId: job.auditId,
+                status: job.status,
+                progress: job.progress,
+                currentStage: job.currentStage,
+                error: job.error ?? null,
+                report: job.report ?? null,
+                completedAt: job.completedAt,
+                documentId: job.documentId,
+                projectId: job.projectId,
+                source: "database" as const,
+            },
+        });
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : "Failed to fetch latest audit";
+        console.error("[AuditEngine] GET /latest failed:", error);
         return res.status(500).json({ success: false, error: message });
     }
 });

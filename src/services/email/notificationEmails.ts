@@ -1156,3 +1156,177 @@ ColabWize Security Team`,
   return success;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Review completion                                                   */
+/* ------------------------------------------------------------------ */
+
+export interface ReviewCompletedNote {
+  type: string;
+  tag: string | null;
+  quote: string;
+  comment: string | null;
+  replacementText: string | null;
+}
+
+export interface ReviewCompletedSummary {
+  total: number;
+  notes: number;
+  strikeouts: number;
+  replacements: number;
+  highlights: number;
+  stamps: number;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function truncate(value: string, max: number): string {
+  const trimmed = value.trim();
+  return trimmed.length > max ? trimmed.slice(0, max - 1).trimEnd() + "�" : trimmed;
+}
+
+const REVIEW_TYPE_LABELS: Record<string, string> = {
+  note: "Note",
+  strikeout: "Strikeout",
+  replacement: "Suggested replacement",
+  highlight: "Highlight",
+  stamp: "Stamp",
+};
+
+/**
+ * Notifies the document sender that a reviewer has finished and submitted a review.
+ * Includes a preview of the reviewer's marks, a link to the notes/review, and a
+ * link to edit the document. Never includes review link keys or PINs.
+ */
+export async function sendReviewCompletedEmail(params: {
+  to: string;
+  fullName: string | null;
+  reviewerName: string;
+  documentTitle: string;
+  roundNumber: number;
+  submittedAt: Date;
+  summary: ReviewCompletedSummary;
+  notes: ReviewCompletedNote[];
+  closingNote?: string;
+  reviewUrl: string;
+  editUrl: string;
+  proofUrl?: string;
+}): Promise<boolean> {
+  const {
+    to,
+    fullName,
+    reviewerName,
+    documentTitle,
+    roundNumber,
+    submittedAt,
+    summary,
+    notes,
+    closingNote,
+    reviewUrl,
+    editUrl,
+    proofUrl,
+  } = params;
+
+  const reviewer = reviewerName.trim() || "A reviewer";
+  const title = documentTitle.trim() || "your document";
+  const submittedLabel = submittedAt.toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" });
+
+  const summaryRows = [
+    ["Marks", summary.total],
+    ["Notes", summary.notes],
+    ["Strikeouts", summary.strikeouts],
+    ["Suggested replacements", summary.replacements],
+    ["Highlights", summary.highlights],
+    ["Stamps", summary.stamps],
+  ] as const;
+
+  const summaryHtml = summaryRows
+    .map(([label, value]) => `<tr><td style="padding:4px 12px 4px 0;color:#475569;">${label}</td><td style="padding:4px 0;font-weight:600;color:#0f172a;">${value}</td></tr>`)
+    .join("");
+
+  const closingHtml = closingNote?.trim()
+    ? `<div style="margin:16px 0;padding:12px 14px;background:#f8fafc;border-left:3px solid #1e40af;"><p style="margin:0 0 4px;font-weight:600;color:#1e293b;">Note from ${escapeHtml(reviewer)}</p><p style="margin:0;color:#0f172a;white-space:pre-wrap;">${escapeHtml(closingNote.trim().slice(0, 2000))}</p></div>`
+    : "";
+
+  const previewItems = notes.slice(0, 6);
+  const previewHtml = previewItems.length
+    ? `<div style="margin:20px 0;">
+        <h3 style="margin:0 0 10px;font-size:15px;color:#1e293b;">Preview of what ${escapeHtml(reviewer)} added</h3>
+        ${previewItems.map((note) => {
+          const label = REVIEW_TYPE_LABELS[note.type] || note.type;
+          const tag = note.tag ? ` <span style="color:#64748b;">· ${escapeHtml(truncate(note.tag, 40))}</span>` : "";
+          const quote = note.quote ? `<p style="margin:4px 0;color:#475569;font-size:13px;">“${escapeHtml(truncate(note.quote, 160))}”</p>` : "";
+          const comment = note.comment ? `<p style="margin:4px 0;color:#0f172a;font-size:13px;">${escapeHtml(truncate(note.comment, 240))}</p>` : "";
+          const replacement = note.replacementText ? `<p style="margin:4px 0;color:#166534;font-size:13px;">Suggested: ${escapeHtml(truncate(note.replacementText, 200))}</p>` : "";
+          return `<div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+            <p style="margin:0;font-weight:600;color:#1e40af;font-size:13px;">${label}${tag}</p>
+            ${quote}${comment}${replacement}
+          </div>`;
+        }).join("")}
+        ${notes.length > previewItems.length ? `<p style="font-size:13px;color:#64748b;">+${notes.length - previewItems.length} more in the full review.</p>` : ""}
+      </div>`
+    : `<p style="margin:16px 0;color:#475569;">${escapeHtml(reviewer)} finished without leaving any marks.</p>`;
+
+  const proofLine = proofUrl
+    ? `<p style="margin:6px 0;"><a href="${proofUrl}" style="color:#1e40af;">Open the corrected draft</a></p>`
+    : "";
+
+  const content = `
+    <p>Hello ${escapeHtml(fullName || "there")},</p>
+    <p><strong>${escapeHtml(reviewer)}</strong> has finished reviewing <strong>“${escapeHtml(title)}”</strong> (Review round ${roundNumber}) and submitted their review at ${escapeHtml(submittedLabel)}.</p>
+    <p>Open the corrected draft to read the marked manuscript. Accept or reject each change in your own draft when you are ready.</p>
+
+    <div style="background-color:#f1f5f9;padding:16px 20px;border-radius:8px;margin:20px 0;text-align:left;">
+      <h2 style="margin:0 0 8px;color:#1e40af;font-size:16px;">Review summary</h2>
+      <table style="border-collapse:collapse;font-size:14px;">${summaryHtml}</table>
+    </div>
+
+    ${closingHtml}
+    ${previewHtml}
+
+    <div style="margin:20px 0;">
+
+      <p style="margin:6px 0;"><a href="${editUrl}" style="color:#1e40af;">Open and edit the document</a></p>
+      ${proofLine}
+    </div>
+  `;
+
+  const html = buildEmailHtml({
+    title: "Review complete",
+    content,
+    ctaText: "Open review in ColabWize",
+    ctaUrl: reviewUrl,
+  });
+
+  const text = [
+    `Hello ${fullName || "there"},`,
+    "",
+    `${reviewer} has finished reviewing "${title}" (Review round ${roundNumber}) and submitted their review at ${submittedLabel}.`,
+    "",
+    `Review summary: ${summary.total} marks (${summary.notes} notes, ${summary.strikeouts} strikeouts, ${summary.replacements} suggested replacements, ${summary.highlights} highlights, ${summary.stamps} stamps).`,
+    closingNote?.trim() ? `\nNote from ${reviewer}:\n${closingNote.trim().slice(0, 2000)}\n` : "",
+    "",
+    `Open review in ColabWize: ${reviewUrl}`,
+    `Open and edit the document: ${editUrl}`,
+    proofUrl ? `Open the corrected draft: ${proofUrl}` : "",
+    "",
+    "ColabWize Team",
+  ].filter(Boolean).join("\n");
+
+  const { success } = await sendEmail({
+    from: "NOTIFICATIONS",
+    to,
+    subject: `Review complete: ${title} — round ${roundNumber}`,
+    html,
+    text,
+  });
+
+  return success;
+}

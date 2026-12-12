@@ -1,0 +1,4 @@
+ALTER TABLE review_passes ADD COLUMN IF NOT EXISTS used_at TIMESTAMP(3);
+ALTER TABLE review_passes ADD COLUMN IF NOT EXISTS used_by_ip TEXT;
+ALTER TABLE review_passes ADD COLUMN IF NOT EXISTS used_by_user_agent TEXT;
+ALTER TABLE review_passes ADD COLUMN IF NOT EXISTS reminder_sent BOOLEAN NOT NULL DEFAULT false;

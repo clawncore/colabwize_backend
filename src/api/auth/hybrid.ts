@@ -467,16 +467,24 @@ router.post("/verify-recaptcha", async (req, res) => {
     const result = await verifyRecaptcha(token);
 
     if (!result.success) {
+      // Include score + error-codes so the frontend can tell a low score
+      // (→ show the manual challenge / retry) apart from a hard rejection.
       return res.status(403).json({
         success: false,
         message: result.message || "Automated activity detected. Please try again or contact support.",
+        score: result.score,
+        errorCodes: result["error-codes"] || [],
       });
     }
 
     return res.status(200).json({ success: true, message: "Verified", score: result.score });
   } catch (error) {
     console.error("[reCAPTCHA] Verification endpoint error:", error);
-    return res.status(200).json({ success: true, message: "Bypassed (error)" });
+    // Fail-closed: never approve when verification could not be completed.
+    return res.status(500).json({
+      success: false,
+      message: "Security verification failed",
+    });
   }
 });
 

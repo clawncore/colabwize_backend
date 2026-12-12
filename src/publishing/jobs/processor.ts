@@ -1,5 +1,7 @@
 import logger from "../../monitoring/logger";
 import type { CanonicalDocument } from "../cdm";
+import { tiptapToCdm } from "../cdm";
+import { compileDocumentCitations } from "../compile/citationCompile";
 import type { GenResult } from "../types";
 import type { PpeSettings } from "../ppe/types";
 import type { ExportJobStore } from "./store";
@@ -57,6 +59,7 @@ const EXT_BY_FORMAT: Record<string, string> = {
   epub: "epub",
   txt: "txt",
   submission: "zip",
+  pubrooter: "zip",
 };
 
 export class ExportJobProcessor {
@@ -85,12 +88,59 @@ export class ExportJobProcessor {
       await this.deps.store.setStatus(jobId, "RUNNING");
       await this.emit(job, 5, "Resolving document");
 
-      if (!job.docVersionId) {
+      let cdm: CanonicalDocument;
+      if (job.settings.sourceContent) {
+        cdm = tiptapToCdm(job.settings.sourceContent);
+      } else if (job.docVersionId) {
+        cdm = await this.deps.resolver.resolve(job.docVersionId);
+      } else {
         throw new Error(
           `Export job ${job.id} has no document version to resolve`,
         );
       }
-      const cdm = await this.deps.resolver.resolve(job.docVersionId);
+
+      if (job.settings.compileCitations && job.projectId) {
+        await this.emit(job, 15, "Formatting citations");
+        cdm = await compileDocumentCitations(
+          cdm,
+          job.projectId,
+          job.settings.cslStyle ?? cdm.settings.cslStyle,
+        );
+      }
+      const paper = job.settings.paper;
+      const authorName = job.settings.author?.trim();
+      cdm = {
+        ...cdm,
+        metadata: {
+          ...cdm.metadata,
+          ...(job.settings.title ? { title: job.settings.title } : {}),
+          ...(authorName
+            ? {
+                authors: [{
+                  name: authorName,
+                  affiliation: paper?.affiliation?.trim() || undefined,
+                  orcid: paper?.orcid?.trim() || undefined,
+                }],
+              }
+            : {}),
+          ...(paper?.email?.trim() ? { correspondingEmail: paper.email.trim() } : {}),
+          ...(paper?.runningHead?.trim() ? { runningHead: paper.runningHead.trim() } : {}),
+          ...(paper?.date?.trim() ? { date: paper.date.trim() } : {}),
+          ...(paper?.course?.trim() ? { course: paper.course.trim() } : {}),
+          ...(paper?.instructor?.trim() ? { instructor: paper.instructor.trim() } : {}),
+          ...(paper?.abstract?.trim() ? { abstract: paper.abstract.trim() } : {}),
+          ...(paper?.funding?.trim() ? { funding: paper.funding.trim() } : {}),
+          ...(paper?.conflictOfInterest?.trim() ? { conflictOfInterest: paper.conflictOfInterest.trim() } : {}),
+          ...(paper?.dataAvailability?.trim() ? { dataAvailability: paper.dataAvailability.trim() } : {}),
+          ...(paper?.targetJournal?.trim() ? { targetJournal: paper.targetJournal.trim() } : {}),
+          ...(paper?.keywords?.trim()
+            ? { keywords: paper.keywords.split(/[,;]/).map((word) => word.trim()).filter(Boolean) }
+            : {}),
+        },
+        ...(job.settings.columns === 2
+          ? { settings: { ...cdm.settings, pageGeometry: { ...cdm.settings.pageGeometry, columns: 2 as const } } }
+          : {}),
+      };
 
       await this.emit(job, 30, `Generating ${job.format}`);
 
@@ -105,7 +155,10 @@ export class ExportJobProcessor {
 
       const ext =
         EXT_BY_FORMAT[result.format] ?? EXT_BY_FORMAT[job.format] ?? "bin";
-      const fileName = `document.${ext}`;
+      const baseName = (job.settings.title || "document")
+        .replace(/[^a-zA-Z0-9-_]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "document";
+      const fileName = `${baseName}.${ext}`;
       const { path, url } = await this.deps.artifactStore.put({
         userId: job.userId,
         jobId,
@@ -121,14 +174,13 @@ export class ExportJobProcessor {
         size: result.sizeBytes,
         checksum: result.checksum,
       });
-      const completed = await this.deps.store.markCompleted(jobId);
-      await this.emit(completed, 100, "Complete");
 
-      // Phase 5: deliver to a destination if one was requested. The artifact
-      // bytes are still in scope, so we push without re-reading storage.
-      if (job.settings.destination && this.deps.destinationRegistry) {
+      if (job.settings.destination && job.settings.destination !== "local" && this.deps.destinationRegistry) {
         await this.pushToDestination(job, fileName, result, url);
       }
+
+      const completed = await this.deps.store.markCompleted(jobId);
+      await this.emit(completed, 100, "Complete");
 
       if (job.billingEventId) {
         await this.deps.confirmBilling(job.billingEventId);
@@ -198,13 +250,13 @@ export class ExportJobProcessor {
         mimeType: result.mimeType,
         getBytes: async () => result.buffer,
         artifactUrl,
+        title: job.settings.title,
+        author: job.settings.author,
       });
       if (!pushResult.ok) {
-        logger.error("Destination push failed", {
-          jobId: job.id,
-          destination,
-          message: pushResult.message,
-        });
+        throw new Error(
+          pushResult.message || `Delivery to ${destination} failed`,
+        );
       }
     } catch (pushErr: any) {
       // A destination push failure must NOT fail the export itself — the

@@ -21,14 +21,14 @@ export class GrammarService {
             }
 
             const prompt = `
-      Analyze the following text ONLY for SPELLING and PUNCTUATION errors.
+      Analyze the following text for high-confidence spelling, grammar, and punctuation errors.
       
       Return a JSON array of objects with the following structure:
       [
         {
           "original": "substring with error",
           "suggestion": "corrected substring",
-          "type": "spelling" | "punctuation",
+          "type": "spelling" | "grammar" | "punctuation",
           "explanation": "Brief explanation of why this is an error"
         }
       ]
@@ -37,8 +37,8 @@ export class GrammarService {
       1. Returns ONLY valid JSON. No markdown formatting.
       2. If no errors are found, return an empty array [].
       3. IGNORE style issues (passive voice, wordiness, etc.).
-      4. IGNORE complex grammar issues involved with sentence structure.
-      5. FOCUS STRICTLY on typos, misspellings, and missing/incorrect punctuation.
+      4. Only suggest grammar fixes for clear errors. Preserve author voice and meaning.
+      5. Preserve research terms, gene symbols, abbreviations, author names, citations, formulas, and valid regional spellings. If unsure, omit the suggestion.
       6. "original" text must EXACTLY match the text in the input.
 
       Text to analyze:
@@ -59,7 +59,7 @@ export class GrammarService {
 
         } catch (error) {
             logger.error("Grammar check failed", { error });
-            return [];
+            throw error;
         }
     }
 }

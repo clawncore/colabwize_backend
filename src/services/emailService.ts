@@ -24,6 +24,7 @@ export class EmailService {
   static sendWorkspaceInvitation = notificationEmails.sendWorkspaceInvitation;
   static sendWorkspaceRemovalEmail = notificationEmails.sendWorkspaceRemovalEmail;
   static sendScanCompletionEmail = notificationEmails.sendScanCompletionEmail;
+  static sendReviewCompletedEmail = notificationEmails.sendReviewCompletedEmail;
   static sendCertificateReadyEmail = notificationEmails.sendCertificateReadyEmail;
   static sendCollaborationNotificationEmail = notificationEmails.sendCollaborationNotificationEmail;
   static sendUsageLimitWarningEmail = notificationEmails.sendUsageLimitWarningEmail;

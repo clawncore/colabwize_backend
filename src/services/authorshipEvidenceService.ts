@@ -4,9 +4,9 @@ import logger from "../monitoring/logger";
 import {
   AuthorshipEvidenceBatchPayload,
   AuthorshipEvidencePayload,
-  AuthorshipContributionSummary,
   AuthorshipAnomalyPayload,
 } from "../types/authorshipEvidence";
+import { sanitizeClientEvidence } from "./authorshipScore";
 
 export interface RecordedEvidenceBatchResult {
   batchId: string;
@@ -19,9 +19,11 @@ export interface ServerObservedEditInput {
   sessionId: string;
   clientSessionId?: string;
   updateHash: string;
+  receivedAt?: Date;
   blockIds?: string[];
   insertedChars?: number;
   deletedChars?: number;
+  editCount?: number;
   payload?: Record<string, unknown>;
 }
 
@@ -41,10 +43,14 @@ export interface WritingSessionSnapshotInput {
   copyPastes: Array<{
     text?: string;
     time: number;
-    copyPasteReason: "largeSingleEvent" | "rapidInsertionBurst";
+    copyPasteReason: "largeSingleEvent" | "rapidInsertionBurst" | "clipboard";
     copyPasteChars: number;
     copyPasteDurationMs: number;
     copyPasteSourceEdits: number;
+  }>;
+  aiInserts?: Array<{
+    chars: number;
+    time: number;
   }>;
   metrics?: {
     totalTimeMs: number;
@@ -79,6 +85,7 @@ export class AuthorshipEvidenceService {
     }
 
     const batch = await prisma.authorshipEvidenceBatch.create({
+      select: { id: true },
       data: {
         project_id: input.projectId,
         user_id: userId,
@@ -120,14 +127,13 @@ export class AuthorshipEvidenceService {
     });
 
     await prisma.authorshipEvidenceBatch.update({
+      select: { id: true },
       where: { id: batch.id },
       data: {
         status: "processed",
         processed_at: new Date(),
       },
     });
-
-    await this.rebuildContributions(input.projectId);
 
     const evidenceIds = normalizedEvidence.map((e) => e.evidenceId);
 
@@ -152,6 +158,25 @@ export class AuthorshipEvidenceService {
 
     const sessionId = input.clientSessionId ?? `client-${this.hashPayload({ projectId: input.projectId, userId: input.userId })}`;
     const savedAt = input.savedAt ? new Date(input.savedAt) : new Date();
+
+    const previousBatches = await prisma.authorshipEvidenceBatch.findMany({
+      where: {
+        project_id: input.projectId,
+        user_id: input.userId,
+        session_id: sessionId,
+        source: "client_batch",
+      },
+      select: { id: true },
+    });
+    if (previousBatches.length > 0) {
+      const batchIds = previousBatches.map((batch) => batch.id);
+      await prisma.authorshipEvidence.deleteMany({
+        where: { batch_id: { in: batchIds } },
+      });
+      await prisma.authorshipEvidenceBatch.deleteMany({
+        where: { id: { in: batchIds } },
+      });
+    }
     const evidence: AuthorshipEvidencePayload[] = [
       {
         projectId: input.projectId,
@@ -187,6 +212,27 @@ export class AuthorshipEvidenceService {
         payload: {
           kind: "writing_session",
           session,
+        },
+      });
+    });
+
+    (input.aiInserts ?? []).forEach((aiInsert, index) => {
+      evidence.push({
+        projectId: input.projectId,
+        userId: input.userId!,
+        evidenceId: `ws-ai-${sessionId}-${index}-${this.hashPayload(aiInsert).slice(0, 16)}`,
+        evidenceType: "ai_assistance",
+        source: "editor_api",
+        strength: "medium",
+        sessionId,
+        clientSessionId: input.clientSessionId,
+        eventTimestamp: new Date(aiInsert.time).toISOString(),
+        insertedChars: aiInsert.chars,
+        editCount: 1,
+        aiAssisted: true,
+        payload: {
+          kind: "ai_apply",
+          chars: aiInsert.chars,
         },
       });
     });
@@ -250,13 +296,14 @@ export class AuthorshipEvidenceService {
         userId: input.userId,
         evidenceId: blockId ? `${evidenceId}-${blockId}` : evidenceId,
         evidenceType: "server_observed_edit",
-        source: "hocuspocus",
+        source: "hocuspocus_v2",
         strength: "strong",
         evidenceHash: input.updateHash,
+        eventTimestamp: input.receivedAt?.toISOString(),
         blockId,
         insertedChars: input.insertedChars ?? 0,
         deletedChars: input.deletedChars ?? 0,
-        editCount: 1,
+        editCount: input.editCount ?? 1,
         payload: input.payload ?? {},
       })),
     });
@@ -324,21 +371,43 @@ export class AuthorshipEvidenceService {
   }
 
   static async getProjectContributions(projectId: string) {
-    const contributions = await prisma.authorshipContribution.findMany({
-      where: { project_id: projectId },
-      include: {
-        user: {
-          select: {
-            id: true,
-            email: true,
-            full_name: true,
-            avatar_url: true,
-          },
-        },
-      },
-      orderBy: { contribution_score: "desc" },
-    });
-
+    const contributions = await prisma.$queryRaw<Array<{
+      user_id: string; email: string; full_name: string | null; avatar_url: string | null;
+      inserted_chars: number; deleted_chars: number; edit_count: number;
+      server_observed_edits: number; ai_assisted_edits: number; contribution_score: number;
+      evidence_count: number; first_contribution_at: Date; last_contribution_at: Date; user_last_evidence_at: Date;
+    }>>`
+      WITH grouped AS (
+        SELECT user_id, COALESCE(NULLIF(BTRIM(block_id), ''), '__document') AS block_id,
+          SUM(CASE WHEN observed THEN inserted_chars ELSE 0 END) AS inserted_chars,
+          SUM(CASE WHEN observed THEN deleted_chars ELSE 0 END) AS deleted_chars,
+          SUM(CASE WHEN observed THEN edit_count ELSE 0 END) AS edit_count,
+          SUM(CASE WHEN observed THEN COALESCE(NULLIF(edit_count, 0), 1) ELSE 0 END) AS server_observed_edits,
+          SUM(CASE WHEN ai_assisted OR evidence_type = 'ai_assistance' THEN COALESCE(NULLIF(edit_count, 0), 1) ELSE 0 END) AS ai_assisted_edits,
+          COUNT(*) AS evidence_count,
+          MIN(server_received_at) AS first_contribution_at,
+          MAX(server_received_at) AS last_contribution_at
+        FROM (
+          SELECT *, (source = 'hocuspocus_v2' AND evidence_type = 'server_observed_edit' AND strength = 'strong') AS observed
+          FROM authorship_evidence WHERE project_id = ${projectId}
+        ) evidence
+        GROUP BY user_id, COALESCE(NULLIF(BTRIM(block_id), ''), '__document')
+      ), scored AS (
+        SELECT grouped.*,
+          COALESCE(ROUND(100 * SUM(inserted_chars) OVER (PARTITION BY user_id) /
+            NULLIF(SUM(inserted_chars) OVER (), 0)), 0) AS contribution_score,
+          SUM(evidence_count) OVER (PARTITION BY user_id) AS user_evidence_count,
+          MAX(last_contribution_at) OVER (PARTITION BY user_id) AS user_last_evidence_at
+        FROM grouped
+      )
+      SELECT scored.user_id, users.email, users.full_name, users.avatar_url,
+        inserted_chars::double precision, deleted_chars::double precision, edit_count::double precision,
+        server_observed_edits::double precision, ai_assisted_edits::double precision,
+        contribution_score::double precision, user_evidence_count::double precision AS evidence_count,
+        first_contribution_at, last_contribution_at, user_last_evidence_at
+      FROM scored JOIN users ON users.id = scored.user_id
+      ORDER BY contribution_score DESC, scored.user_id, scored.block_id
+    `;
     const sessions = await prisma.authorshipCollaborationSession.findMany({
       where: { project_id: projectId },
       select: {
@@ -348,24 +417,14 @@ export class AuthorshipEvidenceService {
       },
     });
 
-    const evidence = await prisma.authorshipEvidence.findMany({
-      where: { project_id: projectId },
-      select: { user_id: true },
-    });
-
-    const evidenceCounts = evidence.reduce((counts: Record<string, number>, item: any) => {
-      if (!item.user_id) return counts;
-      counts[item.user_id] = (counts[item.user_id] ?? 0) + 1;
-      return counts;
-    }, {} as Record<string, number>);
-
+    const lastEvidenceAt = new Map(contributions.map(row => [row.user_id, row.user_last_evidence_at]));
     const sessionCounts = sessions.reduce((counts: Record<string, number>, item: any) => {
       counts[item.user_id] = (counts[item.user_id] ?? 0) + 1;
       return counts;
     }, {} as Record<string, number>);
 
     const sessionMinutes = sessions.reduce((counts: Record<string, number>, item: any) => {
-      const end = item.disconnected_at ?? new Date();
+      const end = item.disconnected_at ?? lastEvidenceAt.get(item.user_id) ?? item.authenticated_at;
       const minutes = Math.max(
         0,
         Math.round((end.getTime() - item.authenticated_at.getTime()) / 60_000)
@@ -376,149 +435,69 @@ export class AuthorshipEvidenceService {
 
     return contributions.map((contribution: typeof contributions[number]) => ({
       userId: contribution.user_id,
-      userName: contribution.user.full_name || contribution.user.email.split("@")[0] || "Unknown user",
-      userEmail: contribution.user.email,
-      avatarUrl: contribution.user.avatar_url,
+      userName: contribution.full_name || contribution.email.split("@")[0] || "Unknown user",
+      userEmail: contribution.email,
+      avatarUrl: contribution.avatar_url,
       insertedChars: contribution.inserted_chars,
       deletedChars: contribution.deleted_chars,
       editCount: contribution.edit_count,
       serverObservedEdits: contribution.server_observed_edits,
       aiAssistedEdits: contribution.ai_assisted_edits,
-      offlineEdits: contribution.offline_edits,
+      offlineEdits: 0,
       contributionScore: contribution.contribution_score,
       collaborationSessions: sessionCounts[contribution.user_id] ?? 0,
-      evidenceCount: evidenceCounts[contribution.user_id] ?? 0,
+      evidenceCount: contribution.evidence_count,
       activeMinutes: sessionMinutes[contribution.user_id] ?? 0,
       firstContributionAt: contribution.first_contribution_at?.toISOString() ?? null,
       lastContributionAt: contribution.last_contribution_at?.toISOString() ?? null,
     }));
   }
 
-  static async rebuildContributions(projectId: string) {
-    const evidence = await prisma.authorshipEvidence.findMany({
-      where: { project_id: projectId },
-      orderBy: { server_received_at: "asc" },
+  static async userCanAccessProject(projectId: string, userId: string): Promise<boolean> {
+    const project = await prisma.project.findFirst({
+      where: {
+        id: projectId,
+        OR: [
+          { user_id: userId },
+          { collaborators: { some: { user_id: userId } } },
+          { workspace: { members: { some: { user_id: userId } } } },
+        ],
+      },
+      select: { id: true },
     });
-
-    const grouped = new Map<string, AuthorshipContributionSummary>();
-
-    for (const item of evidence) {
-      if (!item.user_id) continue;
-
-      const blockId = item.block_id?.trim() || "__document";
-      const key = `${item.user_id}:${blockId}`;
-      const existing =
-        grouped.get(key) ??
-        ({
-          userId: item.user_id,
-          blockId,
-          sectionTitle: item.section_title ?? undefined,
-          insertedChars: 0,
-          deletedChars: 0,
-          editCount: 0,
-          serverObservedEdits: 0,
-          aiAssistedEdits: 0,
-          offlineEdits: 0,
-          contributionScore: 0,
-          firstContributionAt: null,
-          lastContributionAt: null,
-        } as AuthorshipContributionSummary);
-
-      existing.insertedChars += item.inserted_chars;
-      existing.deletedChars += item.deleted_chars;
-      existing.editCount += item.edit_count;
-      existing.aiAssistedEdits += item.ai_assisted ? item.edit_count : 0;
-      existing.serverObservedEdits +=
-        item.source === "hocuspocus" || item.evidence_type === "server_observed_edit"
-          ? item.edit_count
-          : 0;
-      existing.offlineEdits +=
-        item.payload && typeof item.payload === "object"
-          ? Number((item.payload as Record<string, unknown>).offline ?? 0)
-          : 0;
-      existing.firstContributionAt = existing.firstContributionAt
-        ? new Date(Math.min(existing.firstContributionAt.getTime(), item.server_received_at.getTime()))
-        : item.server_received_at;
-      existing.lastContributionAt = item.server_received_at;
-      existing.contributionScore =
-        existing.serverObservedEdits * 1 +
-        existing.aiAssistedEdits * 0.4 -
-        existing.offlineEdits * 0.25;
-
-      grouped.set(key, existing);
-    }
-
-    await prisma.$transaction(
-      grouped.size > 0
-        ? Array.from(grouped.values()).map((summary) =>
-            prisma.authorshipContribution.upsert({
-              where: {
-                project_id_user_id_block_id: {
-                  project_id: projectId,
-                  user_id: summary.userId,
-                  block_id: summary.blockId ?? "__document",
-                },
-              },
-              update: {
-                inserted_chars: summary.insertedChars,
-                deleted_chars: summary.deletedChars,
-                edit_count: summary.editCount,
-                server_observed_edits: summary.serverObservedEdits,
-                ai_assisted_edits: summary.aiAssistedEdits,
-                offline_edits: summary.offlineEdits,
-                contribution_score: summary.contributionScore,
-                first_contribution_at: summary.firstContributionAt,
-                last_contribution_at: summary.lastContributionAt,
-              },
-              create: {
-                project_id: projectId,
-                user_id: summary.userId,
-                block_id: summary.blockId ?? "__document",
-                section_title: summary.sectionTitle,
-                inserted_chars: summary.insertedChars,
-                deleted_chars: summary.deletedChars,
-                edit_count: summary.editCount,
-                server_observed_edits: summary.serverObservedEdits,
-                ai_assisted_edits: summary.aiAssistedEdits,
-                offline_edits: summary.offlineEdits,
-                contribution_score: summary.contributionScore,
-                first_contribution_at: summary.firstContributionAt,
-                last_contribution_at: summary.lastContributionAt,
-              },
-            })
-          )
-        : []
-    );
+    return Boolean(project);
   }
 
   private static normalizeEvidenceInput(
     batch: AuthorshipEvidenceBatchPayload,
     evidence: AuthorshipEvidencePayload
   ): AuthorshipEvidencePayload {
+    const clientBatch = batch.source !== "server_observed";
+    const sanitized = clientBatch ? sanitizeClientEvidence(evidence) : evidence;
     const evidenceHash =
-      evidence.evidenceHash ??
+      sanitized.evidenceHash ??
       this.hashPayload({
-        projectId: evidence.projectId,
-        userId: evidence.userId,
-        evidenceId: evidence.evidenceId,
-        evidenceType: evidence.evidenceType,
-        source: evidence.source,
-        eventTimestamp: evidence.eventTimestamp,
-        blockId: evidence.blockId,
-        insertedChars: evidence.insertedChars,
-        deletedChars: evidence.deletedChars,
-        payload: evidence.payload,
+        projectId: sanitized.projectId,
+        userId: sanitized.userId,
+        evidenceId: sanitized.evidenceId,
+        evidenceType: sanitized.evidenceType,
+        source: sanitized.source,
+        eventTimestamp: sanitized.eventTimestamp,
+        blockId: sanitized.blockId,
+        insertedChars: sanitized.insertedChars,
+        deletedChars: sanitized.deletedChars,
+        payload: sanitized.payload,
       });
 
-    const projectId = evidence.projectId || batch.projectId;
-    const blockId = evidence.blockId?.trim() || "__document";
+    const projectId = sanitized.projectId || batch.projectId;
+    const blockId = sanitized.blockId?.trim() || "__document";
 
     return {
-      ...evidence,
+      ...sanitized,
       projectId,
       blockId,
       evidenceHash,
-      serverReceivedAt: evidence.serverReceivedAt ?? new Date().toISOString(),
+      serverReceivedAt: sanitized.serverReceivedAt ?? new Date().toISOString(),
     };
   }
 }

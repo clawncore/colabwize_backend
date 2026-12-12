@@ -1,8 +1,28 @@
 import { Router } from "express";
 import { authenticateExpressRequest } from "../../middleware/auth";
 import { CommentService } from "../../services/teamChatService";
+import { prisma } from "../../lib/prisma";
+import { checkProjectAccess } from "../../lib/auth-helpers";
 
 const router: Router = Router();
+
+router.post("/read", authenticateExpressRequest, async (req, res) => {
+  try {
+    const userId = (req as any).user?.id;
+    if (!userId) return res.status(401).json({ success: false, error: "Authentication required" });
+    if (typeof req.body.messageId !== "string") return res.status(400).json({ success: false, error: "Message ID is required" });
+    const message = await prisma.teamChatMessage.findUnique({ where: { id: req.body.messageId } });
+    if (!message) return res.status(404).json({ success: false, error: "Message not found" });
+    const member = message.workspace_id && await prisma.workspaceMember.findUnique({ where: { workspace_id_user_id: { workspace_id: message.workspace_id, user_id: userId } } });
+    const projectAccess = message.project_id && await checkProjectAccess(message.project_id, userId);
+    if (message.user_id !== userId && !member && !projectAccess) return res.status(403).json({ success: false, error: "Access denied" });
+    await CommentService.markMessageAsRead(message.id, userId);
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("Failed to mark message as read", error);
+    return res.status(500).json({ success: false, error: "Could not mark message as read" });
+  }
+});
 
 interface AuthRequest {
   user?: { id: string; email?: string };

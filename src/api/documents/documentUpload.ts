@@ -179,6 +179,11 @@ router.get(
       const project = await DocumentUploadService.getProjectById(
         projectId as string,
         userId,
+        {
+          includeContent: DocumentUploadService.parseIncludeContent(
+            req.query.includeContent,
+          ),
+        },
       );
 
       if (!project) {
@@ -253,6 +258,7 @@ router.put(
         citation_style,
         status,
         outline,
+        due_date,
       } = req.body as any;
       const userId = req.user!.id;
 
@@ -271,7 +277,10 @@ router.put(
         word_count || 0,
         citation_style,
         outline,
-        status ? { status } : undefined,
+        {
+          ...(status ? { status } : {}),
+          ...(due_date ? { due_date: new Date(due_date) } : {}),
+        },
       );
 
       if (!updatedProject) {
@@ -307,7 +316,7 @@ router.post(
   authenticateExpressRequest,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { title, description, content, workspace_id, linked_library } = req.body as any;
+      const { title, description, content, workspace_id, linked_library, citation_style, due_date } = req.body as any;
       const userId = req.user!.id;
 
       logger.info(
@@ -328,7 +337,9 @@ router.post(
         content || null,
         null, // outline
         workspace_id || undefined,
-        linked_library
+        linked_library,
+        citation_style || null,
+        due_date || null,
       );
 
       return res.status(201).json({

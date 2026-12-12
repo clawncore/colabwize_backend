@@ -8,6 +8,7 @@ import { listPublisherProfiles } from "../ppe/profiles";
 import { buildExportPreviewHtml, buildExportPreviewPieces } from "../ppe/preview";
 import type { TemplateResolver } from "../templates/engine";
 import type { CdmResolver } from "./cdmResolver";
+import type { ExportJobSettings } from "./types";
 import type { CanonicalDocument } from "../cdm";
 import { tiptapToCdm } from "../cdm";
 import logger from "../../monitoring/logger";
@@ -32,13 +33,33 @@ const createJobSchema = z
     "epub",
     "txt",
     "submission",
+    "pubrooter",
   ]),
   settings: z
     .object({
       cslStyle: z.string().min(1).optional(),
       templateId: z.string().min(1).optional(),
       enableCiteproc: z.boolean().optional(),
+      compileCitations: z.boolean().optional(),
+      columns: z.union([z.literal(1), z.literal(2)]).optional(),
       title: z.string().optional(),
+      author: z.string().optional(),
+      paper: z
+        .object({
+          affiliation: z.string().optional(),
+          email: z.string().optional(),
+          orcid: z.string().optional(),
+          runningHead: z.string().optional(),
+          date: z.string().optional(),
+          course: z.string().optional(),
+          instructor: z.string().optional(),
+          keywords: z.string().optional(),
+          abstract: z.string().optional(),
+          funding: z.string().optional(),
+          conflictOfInterest: z.string().optional(),
+          dataAvailability: z.string().optional(),
+        })
+        .optional(),
       destination: z.string().optional(),
       ppe: z
         .object({
@@ -172,7 +193,16 @@ export function createPublishingRouter(
         docVersionId: parsed.data.docVersionId,
         cdm,
         format: parsed.data.format,
-        settings: parsed.data.settings,
+        settings: {
+          ...parsed.data.settings,
+          // The request only enqueues. The worker compiles citations from the
+          // library, then renders. Editor HTML is not an input.
+          defer: true,
+          compileCitations:
+            parsed.data.settings?.compileCitations !== false &&
+            Boolean(parsed.data.projectId && parsed.data.content),
+          sourceContent: parsed.data.content,
+        } as ExportJobSettings,
       });
       return res.status(202).json({ success: true, data: enqueued });
     } catch (e) {

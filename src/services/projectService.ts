@@ -20,7 +20,16 @@ export class ProjectService {
         where: whereClause,
         orderBy: { updated_at: "desc" },
         take: limit,
-        include: {
+        select: {
+          id: true,
+          user_id: true,
+          title: true,
+          description: true,
+          status: true,
+          word_count: true,
+          workspace_id: true,
+          created_at: true,
+          updated_at: true,
           user: {
             select: {
               id: true,

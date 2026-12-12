@@ -237,8 +237,8 @@ export const ExtractStage: AuditPipelineStage = {
                 category: "EXTRACTION",
                 type: "UNRESOLVED_INLINE_CITATIONS",
                 severity: "INFO",
-                message: "Inline citations were extracted, but no structured citation IDs were available for direct bibliography lookup.",
-                suggestedFix: "The audit will continue using text-based matching and external verification where possible.",
+                message: "Inline citations were extracted, but none of them carry a library id.",
+                suggestedFix: "Insert sources from the citation library. Plain typed citations stay unlinked and are not matched against the page text.",
                 autoFixAvailable: false,
             });
         }

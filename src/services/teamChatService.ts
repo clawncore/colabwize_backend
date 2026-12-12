@@ -280,9 +280,17 @@ export class CommentService {
     try {
       const message = await prisma.teamChatMessage.findUnique({
         where: { id: messageId },
+        include: { project: { select: { user_id: true } } },
       });
       if (!message) throw new Error("Message not found");
-      if (message.user_id !== userId) throw new Error("Unauthorized");
+      let canResolve = message.user_id === userId || message.project?.user_id === userId;
+      if (!canResolve && message.project_id) {
+        const collab = await prisma.collaboratorPresence.findUnique({
+          where: { project_id_user_id: { project_id: message.project_id, user_id: userId } },
+        });
+        canResolve = Boolean(collab && collab.permission !== "view");
+      }
+      if (!canResolve) throw new Error("Unauthorized");
 
       const updated = await prisma.teamChatMessage.update({
         where: { id: messageId },

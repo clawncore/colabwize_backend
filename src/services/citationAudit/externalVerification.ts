@@ -32,8 +32,7 @@ export class ExternalVerificationService {
      */
     static async verifyCitationPairs(
         pairs: CitationPair[],
-        userId?: string,
-        options?: { skipUnchanged?: boolean; previousHashes?: Set<string> }
+        userId?: string
     ): Promise<VerificationResult[]> {
         console.log(`[ExternalVerification] Verifying ${pairs.length} citation pairs...`);
 
@@ -53,34 +52,12 @@ export class ExternalVerificationService {
 
         for (let i = 0; i < pairs.length; i++) {
             const pair = pairs[i];
-            const hash = this.computePairHash(pair);
-
-            // Incremental audit: skip unchanged pairs
-            if (options?.skipUnchanged && options?.previousHashes?.has(hash)) {
-                cachedResults.push({
-                    result: {
-                        inlineLocation: {
-                            start: pair.inline.start,
-                            end: pair.inline.end,
-                            text: pair.inline.text,
-                        },
-                        status: "VERIFIED",
-                        message: "Unchanged from previous audit — skipped re-verification.",
-                        existenceStatus: "CONFIRMED",
-                        supportStatus: "PENDING",
-                        similarity: 1.0,
-                        _cached: true,
-                        _cacheReason: "unchanged",
-                    } as any,
-                    originalIndex: i,
-                });
-                continue;
-            }
+            const hash = this.computePairHash(pair, userId);
 
             // Check content-hash cache
             const cached = await this.checkCache(hash);
             if (cached) {
-                cachedResults.push({ result: cached, originalIndex: i });
+                cachedResults.push({ result: { ...cached, inlineLocation: { start: pair.inline.start, end: pair.inline.end, text: pair.inline.text } }, originalIndex: i });
                 continue;
             }
 
@@ -101,21 +78,23 @@ export class ExternalVerificationService {
                 batch.map(({ pair, originalIndex }) =>
                     this.verifyPairWithTimeout(pair, zoteroCreds).then((result) => {
                         // Store in cache asynchronously (don't block)
-                        const hash = this.computePairHash(pair);
-                        this.storeCache(hash, result).catch(() => {});
+                        const hash = this.computePairHash(pair, userId);
+                        if (!["PROVIDER_ERROR", "RATE_LIMITED", "RETRY_REQUIRED"].includes(result.status)) {
+                            this.storeCache(hash, result).catch(() => {});
+                        }
                         return { result, originalIndex };
                     }).catch((error) => {
                         const err = error as Error;
                         const message = err?.message ?? "Verification error occurred";
-                        const looksLikeProviderIssue =
-                            /timeout|timed out|econnreset|fetch failed|socket hang up|network|unavailable|rate.?limit|429|503/i.test(
-                                message,
-                            );
-
+                        const looksLikeRateLimit = /rate.?limit|429/i.test(message);
                         logger.error("Verification error for citation", {
                             inline: pair.inline.text,
                             error: message,
                         });
+
+                        const providerStatus: VerificationStatus = looksLikeRateLimit
+                            ? "RATE_LIMITED"
+                            : "PROVIDER_ERROR";
 
                         return {
                             result: {
@@ -124,10 +103,11 @@ export class ExternalVerificationService {
                                     end: pair.inline.end,
                                     text: pair.inline.text,
                                 },
-                                status: (looksLikeProviderIssue ? "RETRY_REQUIRED" : "VERIFICATION_FAILED") as VerificationStatus,
-                                message: looksLikeProviderIssue
-                                    ? "The academic database provider is currently unavailable. Please retry this citation in a few minutes."
-                                    : message,
+                                status: providerStatus,
+                                message:
+                                    providerStatus === "RATE_LIMITED"
+                                        ? "Academic database rate limit hit. Retry this citation shortly."
+                                        : "The academic database provider is currently unavailable. Please retry this citation in a few minutes.",
                                 existenceStatus: "UNKNOWN",
                                 supportStatus: "PENDING",
                                 similarity: 0,
@@ -174,8 +154,12 @@ export class ExternalVerificationService {
     /**
      * Compute a content hash for a citation pair for caching/incremental audit.
      */
-    static computePairHash(pair: CitationPair): string {
+    static computePairHash(pair: CitationPair, userId?: string): string {
         const content = JSON.stringify({
+            version: 2,
+            userId,
+            citationId: pair.inline.citationId,
+            context: pair.inline.context,
             inline: pair.inline.text,
             ref: pair.reference?.rawText ?? "",
             doi: pair.reference?.extractedDOI ?? "",
@@ -197,19 +181,10 @@ export class ExternalVerificationService {
 
             // Check TTL
             const age = Date.now() - cached.created_at.getTime();
-            if (age > this.CACHE_TTL_MS) {
-                // Expired — delete in background
-                prisma.verificationCache.delete({ where: { hash } }).catch(() => {});
-                return null;
-            }
+            if (age > this.CACHE_TTL_MS) return null;
 
-            // Increment hit counter in background
-            prisma.verificationCache.update({
-                where: { hash },
-                data: { hits: { increment: 1 } },
-            }).catch(() => {});
-
-            return cached.result_json as VerificationResult;
+            const result = cached.result_json as VerificationResult | null;
+            return result?.status && !["PROVIDER_ERROR", "RATE_LIMITED", "RETRY_REQUIRED"].includes(result.status) ? result : null;
         } catch {
             return null; // Cache failure should never block verification
         }
@@ -251,10 +226,13 @@ export class ExternalVerificationService {
 
         // Case 1: No matching reference found
         if (!pair.reference) {
+            const missingRow = Boolean(pair.inline.citationId);
             return {
                 inlineLocation,
                 status: "UNMATCHED_REFERENCE",
-                message: `No matching reference found for citation "${pair.inline.text}"`,
+                message: missingRow
+                    ? `Citation id ${pair.inline.citationId} is in the document but there is no Citation row for it on this project.`
+                    : `"${pair.inline.text}" is plain text in the editor. It has no library id, so it was not paired by matching the page.`,
             };
         }
 
@@ -307,7 +285,16 @@ export class ExternalVerificationService {
                 }
             }
 
-            // 3c. Semantic Scholar DOI lookup (fallback — better abstract coverage)
+            // 3c. OpenAlex DOI lookup when CrossRef has no record
+            if (!bestMatch) {
+                const { OpenAlexService } = require("../openAlexService");
+                const openAlex = await OpenAlexService.getWorkByDoi(pair.reference.extractedDOI);
+                if (openAlex) {
+                    bestMatch = { ...openAlex, database: "openalex", similarity: 1.0 };
+                }
+            }
+
+            // 3d. Semantic Scholar DOI lookup (fallback — better abstract coverage)
             if (!bestMatch) {
                 const ssResult = await SemanticScholarService.getPaperByDoi(pair.reference.extractedDOI);
                 if (ssResult) {
@@ -357,7 +344,24 @@ export class ExternalVerificationService {
                 }
             }
 
-            // 4b. Full search across all 7 APIs (CrossRef + OpenAlex + arXiv + PubMed + SemanticScholar + IEEE + DOAJ)
+            // 4b. OpenAlex title + year before the wider search
+            if (!bestMatch && pair.reference.extractedTitle) {
+                const { OpenAlexService } = require("../openAlexService");
+                const openAlexHits = await OpenAlexService.searchByTitle(pair.reference.extractedTitle, 5);
+                if (openAlexHits.length > 0) {
+                    const title = pair.reference.extractedTitle.toLowerCase();
+                    for (const paper of openAlexHits) {
+                        paper.similarity = this.compareStrings(title, (paper.title || "").toLowerCase());
+                    }
+                    openAlexHits.sort((a, b) => (b.similarity || 0) - (a.similarity || 0));
+                    if ((openAlexHits[0].similarity || 0) >= 0.45) {
+                        bestMatch = { ...openAlexHits[0], database: "openalex" };
+                        apiResults = openAlexHits;
+                    }
+                }
+            }
+
+            // 4c. Full search across all 7 APIs (CrossRef + OpenAlex + arXiv + PubMed + SemanticScholar + IEEE + DOAJ)
             if (!bestMatch) {
                 console.log(`   🌐 Searching all 7 academic databases in parallel...`);
                 logger.info("Verifying citation", { inline: pair.inline.text, query: searchQuery });
@@ -367,7 +371,7 @@ export class ExternalVerificationService {
 
                 if (apiResults.length > 0) {
                     // Calculate similarity against the reference text for ranking
-                    const refText = pair.reference.rawText.toLowerCase();
+                    const refText = (pair.reference.extractedTitle || pair.reference.rawText).toLowerCase();
                     for (const paper of apiResults) {
                         paper.similarity = this.calculateSimilarity(refText, paper.title, paper.abstract);
                     }
@@ -394,7 +398,7 @@ export class ExternalVerificationService {
 
             return {
                 inlineLocation,
-                status: looksLikeBookOrArchive ? "INSUFFICIENT_EVIDENCE" : "VERIFICATION_FAILED",
+                status: looksLikeBookOrArchive ? "INSUFFICIENT_EVIDENCE" : "NOT_FOUND",
                 message: looksLikeBookOrArchive
                     ? `Source could not be automatically verified. Short or DOI-only references often indicate books, historical sources, or local archives.`
                     : `External verification inconclusive. Could not confirm in any academic database (CrossRef, OpenAlex, arXiv, PubMed, Semantic Scholar, IEEE, DOAJ) for: "${refTitle}" by ${author} (${year}).`,
@@ -407,12 +411,12 @@ export class ExternalVerificationService {
         // Case 6: Evaluate Match Quality (Tiered Scoring)
         const similarity = bestMatch.similarity || 0;
 
-        // Retracted sources get an explicit fabrication signal
+        // Retracted sources — existence confirmed, integrity warning
         if (bestMatch.isRetracted) {
             return {
                 inlineLocation,
-                status: "POTENTIAL_FABRICATION",
-                existenceStatus: "NOT_FOUND",
+                status: "RETRACTED",
+                existenceStatus: "CONFIRMED",
                 supportStatus: "PENDING",
                 message: `🚨 Retracted source detected: "${bestMatch.title}". This paper has been retracted and should not be cited without acknowledgement.`,
                 similarity,
@@ -430,34 +434,29 @@ export class ExternalVerificationService {
             };
         }
 
-        // Semantic Support Check (AI) — only if abstract available AND similarity is meaningful
-        // Skip for low-similarity matches (< 50%) to save OpenAI API calls
-        let semanticSupport: any = undefined;
-        if (bestMatch.abstract && pair.inline.context && similarity >= 0.5) {
-            console.log(`   🧠 Performing semantic support check...`);
-            const { SemanticClaimService } = require("./semanticClaimService");
-            semanticSupport = await SemanticClaimService.verifyClaim(pair.inline.context, bestMatch.abstract);
-            console.log(`      Status: ${semanticSupport.status}`);
-        } else if (bestMatch.abstract && pair.inline.context && similarity < 0.5) {
-            console.log(`   ⏭️  Skipping semantic check (similarity ${(similarity * 100).toFixed(0)}% < 50% threshold)`);
-        }
+        // Field check against the library row. This replaces the language-model claim check.
+        const fieldNotes = this.compareRecord(pair.reference, bestMatch);
+        const doiExact = Boolean(pair.reference.extractedDOI) && similarity >= 0.99;
+        const yearDisagrees = fieldNotes.some((note) => note.startsWith("Year"));
 
         const buildResult = (status: VerificationStatus, message: string): VerificationResult => ({
             inlineLocation,
             status,
             existenceStatus: status === "VERIFIED" ? "CONFIRMED" : "NOT_FOUND",
-            supportStatus: (semanticSupport?.status || "PENDING") as any,
-            message,
+            supportStatus: "PENDING",
+            message: fieldNotes.length ? `${message} ${fieldNotes.join(" ")}` : message,
             similarity,
-            issues: [],
+            issues: fieldNotes,
             foundPaper: {
                 title: bestMatch.title,
                 year: bestMatch.year,
                 url: bestMatch.url,
-                database: bestMatch.database,
+                database: bestMatch.database || bestMatch.source,
                 abstract: bestMatch.abstract,
                 isRetracted: bestMatch.isRetracted,
-                authors: bestMatch.authors,
+                authors: Array.isArray(bestMatch.authors)
+                    ? bestMatch.authors
+                    : bestMatch.authors ? String(bestMatch.authors).split(", ") : [],
             },
             suggestedMatches: apiResults.slice(0, 3).map((p) => ({
                 title: p.title,
@@ -466,14 +465,20 @@ export class ExternalVerificationService {
                 url: p.url,
                 database: p.source,
             })),
-            semanticSupport,
         });
+
+        if (!doiExact && yearDisagrees) {
+            return buildResult(
+                "METADATA_MISMATCH",
+                `The closest database record does not agree with the library year. Closest paper: "${bestMatch.title}".`,
+            );
+        }
 
         // Tier 1: Poor Match (< 50%)
         if (similarity < 0.5) {
             return buildResult(
-                "VERIFICATION_FAILED",
-                `⚠️ External verification inconclusive (${(similarity * 100).toFixed(0)}% match). Closest paper found: "${bestMatch.title}".`
+                "NOT_FOUND",
+                `External verification inconclusive (${(similarity * 100).toFixed(0)}% match). Closest paper found: "${bestMatch.title}".`,
             );
         }
 
@@ -490,6 +495,31 @@ export class ExternalVerificationService {
             "VERIFIED",
             `✅ Verified: "${bestMatch.title}" (${(similarity * 100).toFixed(0)}% match from ${bestMatch.database})`
         );
+    }
+
+    private static compareRecord(
+        reference: { extractedAuthor?: string; extractedYear?: number; extractedDOI?: string },
+        paper: { year?: number; authors?: string[] | string; doi?: string; url?: string },
+    ): string[] {
+        const notes: string[] = [];
+        if (reference.extractedYear && paper.year && reference.extractedYear !== Number(paper.year)) {
+            notes.push(`Year ${reference.extractedYear} on the library record does not match ${paper.year} on the database record.`);
+        }
+        const author = reference.extractedAuthor?.toLowerCase();
+        if (author) {
+            const names = Array.isArray(paper.authors) ? paper.authors.join(" ") : String(paper.authors || "");
+            if (names && !names.toLowerCase().includes(author)) {
+                notes.push(`First author "${reference.extractedAuthor}" is not listed on the matched paper.`);
+            }
+        }
+        if (reference.extractedDOI) {
+            const wanted = reference.extractedDOI.replace(/^https?:\/\/(dx\.)?doi\.org\//i, "").toLowerCase();
+            const found = `${paper.doi || ""} ${paper.url || ""}`.toLowerCase();
+            if (found.includes("10.") && !found.includes(wanted)) {
+                notes.push(`DOI ${reference.extractedDOI} does not match the database record.`);
+            }
+        }
+        return notes;
     }
 
     /**

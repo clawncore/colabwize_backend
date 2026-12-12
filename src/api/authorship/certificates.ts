@@ -134,6 +134,13 @@ export const getCertificateById = async (req: Request, res: Response) => {
   }
 };
 
+function certificateUserMetadata(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const { issuedReceipt: _receipt, issuedReport: _report, confidenceReport: _confidence, ...metadata } =
+    value as Record<string, import("@prisma/client").Prisma.InputJsonValue | null>;
+  return metadata;
+}
+
 export const createCertificate = async (req: Request, res: Response) => {
   try {
     // Get user from authorization header
@@ -194,7 +201,7 @@ export const createCertificate = async (req: Request, res: Response) => {
         file_size,
         status: "completed", // Default to completed since this is for downloaded certificates
         certificate_type: certificate_type || "authorship",
-        metadata: metadata || {},
+        metadata: certificateUserMetadata(metadata),
       },
     });
 
@@ -364,12 +371,22 @@ export const updateCertificate = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Certificate not found" });
     }
 
+    if (status !== undefined && status !== "revoked") {
+      return res.status(400).json({ error: "Only revocation can change a certificate status." });
+    }
+    const original = certificate.metadata;
+    const issued = original && typeof original === "object" && !Array.isArray(original) &&
+      ("issuedReceipt" in original || "issuedReport" in original);
+    if (issued && metadata !== undefined) {
+      return res.status(400).json({ error: "Issued certificate metadata is immutable." });
+    }
+
     const updatedCertificate = await prisma.certificate.update({
       where: { id },
       data: {
         title,
         status,
-        metadata,
+        metadata: metadata === undefined ? undefined : certificateUserMetadata(metadata),
         updated_at: new Date(),
       },
     });

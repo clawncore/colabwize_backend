@@ -1,13 +1,18 @@
+import { createHash, randomBytes } from 'crypto';
+import { sendCompanionPush } from '../services/companionNotifications';
 import express, { Router } from 'express';
 import bcrypt from 'bcrypt';
 import { prisma } from '../../lib/prisma';
 import { AdminAuthService } from '../services/adminAuthService';
-import { resolveAdminRole } from '../middleware/platformAdmin';
+import { companionRequired } from '../middleware/companion';
+import { resolveAdminRole, resolveSupabaseUser } from '../middleware/platformAdmin';
 import { createAuditLog, extractAuditContext } from '../services/auditLogService';
-import { adminAuthRateLimiter } from '../../middleware/rateLimiter';
+import { adminAuthRateLimiter, adminOperationRateLimiter } from '../../middleware/rateLimiter';
 import logger from '../../monitoring/logger';
 
 const router: Router = express.Router();
+
+const challengeHash = (email: string, token: string) => createHash("sha256").update(email).update(":").update(token).digest("hex");
 
 // Helper to track failed attempts and raise SecurityEvent if threshold crossed
 async function recordFailedAttempt(email: string, ipAddress?: string, userAgent?: string) {
@@ -21,15 +26,18 @@ async function recordFailedAttempt(email: string, ipAddress?: string, userAgent?
       },
     });
 
+    if (recentFailures === 3 && companionRequired(email)) {
+      void sendCompanionPush('cw_critical', 'Multiple failed admin sign-in attempts').catch(() => logger.warn('Companion security notification failed'));
+    }
     if (recentFailures >= 3) {
       await (prisma as any).securityEvent.create({
         data: {
           type: 'brute_force_attempt',
           severity: 'critical',
-          description: `Multiple failed admin login attempts (${recentFailures + 1}) detected for ${email}`,
+          description: `Multiple failed admin login attempts (${recentFailures}) detected for ${email}`,
           ipAddress,
           userAgent,
-          metadata: { email, count: recentFailures + 1 },
+          metadata: { email, count: recentFailures },
         },
       });
     }
@@ -44,17 +52,31 @@ async function recordFailedAttempt(email: string, ipAddress?: string, userAgent?
 router.post('/login', adminAuthRateLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
-    if (!email || !password) {
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
       return res.status(400).json({ success: false, error: 'Email and password are required' });
     }
 
     const auditCtx = extractAuditContext(req);
+    const normalizedEmail = email.trim().toLowerCase();
+    if (companionRequired(normalizedEmail)) {
+      const failures = await prisma.auditLog.count({
+        where: {
+          action: "ADMIN_LOGIN_FAILED",
+          adminEmail: normalizedEmail,
+          ipAddress: auditCtx.ipAddress ?? null,
+          createdAt: { gte: new Date(Date.now() - 15 * 60_000) },
+        },
+      });
+      if (failures >= 3) {
+        return res.status(429).json({ success: false, error: "Too many login attempts. Try again later." });
+      }
+    }
     const validated = await AdminAuthService.validateCredentials(email, password);
 
     if (!validated) {
       await createAuditLog({
         action: 'ADMIN_LOGIN_FAILED',
-        adminEmail: email,
+        adminEmail: normalizedEmail,
         metadata: { reason: 'Invalid credentials' },
         ...auditCtx,
       });
@@ -63,6 +85,26 @@ router.post('/login', adminAuthRateLimiter, async (req, res) => {
     }
 
     const { adminUser, requiresMfa } = validated;
+
+    if (companionRequired(adminUser.email)) {
+      if (!/^[a-f0-9]{64}$/i.test(process.env.ADMIN_COMPANION_SECRET || "")) {
+        return res.status(503).json({ success: false, error: "Phone approval is unavailable" });
+      }
+      const pollToken = randomBytes(32).toString("hex");
+      const challenge = await prisma.adminLoginChallenge.create({ data: {
+        sessionToken: challengeHash(adminUser.email.toLowerCase(), pollToken),
+        ipAddress: auditCtx.ipAddress?.slice(0, 45),
+        userAgent: auditCtx.userAgent?.slice(0, 512),
+        expiresAt: new Date(Date.now() + 120_000),
+      } });
+      void sendCompanionPush("cw_critical", "Admin sign-in approval requested", {
+        challenge_id: challenge.id,
+      }).catch(() => logger.warn("Companion sign-in notification failed"));
+      return res.set("Cache-Control", "no-store").status(202).json({
+        success: true, requiresCompanion: true, challengeId: challenge.id,
+        pollToken, expiresAt: challenge.expiresAt,
+      });
+    }
 
     if (requiresMfa) {
       return res.json({
@@ -105,14 +147,59 @@ router.post('/login', adminAuthRateLimiter, async (req, res) => {
 // ==========================================
 // 2. VERIFY MFA (Step 2 - TOTP Code)
 // ==========================================
+router.post('/companion-status', adminOperationRateLimiter, async (req, res, next) => {
+  const { challengeId, pollToken } = req.body ?? {};
+  const email = process.env.ADMIN_COMPANION_EMAIL?.trim().toLowerCase();
+  if (!email || !companionRequired(email) || typeof challengeId !== "string" ||
+      !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(challengeId) ||
+      typeof pollToken !== "string" || !/^[a-f0-9]{64}$/.test(pollToken)) {
+    return res.status(400).json({ success: false, error: "Invalid approval request" });
+  }
+  res.set("Cache-Control", "no-store");
+  try {
+    const sessionToken = challengeHash(email, pollToken);
+    const result = await prisma.$transaction(async tx => {
+      const challenge = await tx.adminLoginChallenge.findUnique({ where: { sessionToken } });
+      if (!challenge || challenge.id !== challengeId) return { status: "UNAVAILABLE" };
+      if (challenge.expiresAt <= new Date()) return { status: "EXPIRED" };
+      if (challenge.status !== "APPROVED") return { status: challenge.status };
+      const { count } = await tx.adminLoginChallenge.updateMany({
+        where: { id: challenge.id, status: "APPROVED", expiresAt: { gt: new Date() } },
+        data: { status: "CONSUMED" },
+      });
+      if (!count) return { status: "UNAVAILABLE" };
+      const admin = await tx.adminUser.update({
+        where: { email },
+        data: { last_login: new Date() },
+        select: { id: true, email: true, role: true, full_name: true, mfa_enabled: true },
+      });
+      const token = AdminAuthService.generateToken({
+        adminId: admin.id, email: admin.email, role: admin.role, type: "admin", mfaVerified: true, companionVerified: true,
+      });
+      await tx.auditLog.create({ data: {
+        action: "ADMIN_LOGIN_SUCCESS",
+        adminEmail: admin.email,
+        adminId: admin.id,
+        ipAddress: challenge.ipAddress,
+        userAgent: challenge.userAgent,
+      } });
+      return { status: "APPROVED", token, admin, sessionExpiresAt: Date.now() + 2 * 60 * 60_000 - 1000 };
+    });
+    res.json({ success: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.post('/verify-mfa', adminAuthRateLimiter, async (req, res) => {
   try {
     const { email, mfaCode } = req.body;
-    if (!email || !mfaCode) {
+    if (typeof email !== 'string' || typeof mfaCode !== 'string' || !email || !mfaCode) {
       return res.status(400).json({ success: false, error: 'Email and MFA code are required' });
     }
 
     const auditCtx = extractAuditContext(req);
+    if (companionRequired(email)) return res.status(403).json({ success: false, error: 'Phone approval required' });
     const result = await AdminAuthService.verifyMfaAndLogin(email, mfaCode, auditCtx.ipAddress, auditCtx.userAgent);
 
     if (!result) {
@@ -155,6 +242,11 @@ router.get('/me', async (req, res) => {
     // matches an `admin_users` row (both resolved by resolveAdminRole).
     const role = await resolveAdminRole(req);
     if (!role) {
+      const user = await resolveSupabaseUser(req);
+      if (typeof user?.email === "string" && companionRequired(user.email)) {
+        const admin = await prisma.adminUser.findUnique({ where: { email: user.email.toLowerCase() } });
+        if (admin) return res.set("Cache-Control", "no-store").json({ success: true, requiresCompanion: true });
+      }
       return res.status(403).json({ success: false, error: 'Not an administrator' });
     }
 
@@ -211,7 +303,7 @@ router.post('/setup-initial', async (req, res) => {
   try {
     const { email, password, fullName, secretKey } = req.body;
 
-    if (!email || !password) {
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
       return res.status(400).json({ success: false, error: 'Email and password are required' });
     }
 

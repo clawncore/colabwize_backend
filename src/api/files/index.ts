@@ -13,5 +13,7 @@ router.use("/", serveRoutes);
 
 // Mount file processing routes
 router.use("/process", fileProcessingRoutes);
+// Keep the existing direct /api/files import/export contract.
+router.use("/", fileProcessingRoutes);
 
 export default router;

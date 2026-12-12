@@ -1,6 +1,7 @@
 import { PaperDiscoveryService } from "./paperDiscoveryService";
 import { OpenAIService } from "./openaiService";
 import logger from "../monitoring/logger";
+import { loadManuscriptExcerpt } from "./manuscriptExcerpt";
 
 interface ChatMessage {
   role: "user" | "assistant" | "system";
@@ -17,13 +18,15 @@ export class ChatWithPapersService {
     paperIds: string[],
     history: ChatMessage[] = [],
     projectId?: string,
-    model?: string
+    model?: string,
+    userId?: string,
   ): Promise<string> {
     try {
       const start = Date.now();
 
       // 1. Retrieve Context (Abstracts & Project Content)
-      const context = await this.buildContext(paperIds, projectId);
+      if (!userId) throw new Error("Authenticated user is required");
+      const context = await this.buildContext(paperIds, userId, projectId);
 
       if (!context) {
         return "I couldn't find any information on these papers. They might be missing abstracts.";
@@ -78,6 +81,7 @@ export class ChatWithPapersService {
    */
   private static async buildContext(
     paperIds: string[],
+    userId: string,
     projectId?: string
   ): Promise<string> {
     let contextParts: string[] = [];
@@ -88,28 +92,25 @@ export class ChatWithPapersService {
       try {
         // We use a simplified fetch or assume we can access the latest version
         // Ideally we use ProjectServiceEnhanced.getProjectById but we need to extract text from JSON content
-        const project = await prisma.project.findUnique({
-          where: { id: projectId },
-          select: { title: true, content: true },
+        const project = await prisma.project.findFirst({
+          where: {
+            id: projectId,
+            OR: [
+              { user_id: userId },
+              { collaborators: { some: { user_id: userId } } },
+              { workspace: { members: { some: { user_id: userId } } } },
+            ],
+          },
+          select: { title: true },
         });
 
-        if (project && project.content) {
-          // Rudimentary text extraction from Tiptap JSON
-          let projectText = "";
-          try {
-            const contentObj =
-              typeof project.content === "string"
-                ? JSON.parse(project.content)
-                : project.content;
-            projectText = JSON.stringify(contentObj); // Fallback: just dump JSON if traversal is complex
-            // A better extraction would traverse the nodes, but JSON dump is readable enough for LLM
-          } catch (e) {
-            projectText = String(project.content);
+        if (project) {
+          const projectText = await loadManuscriptExcerpt(projectId);
+          if (projectText) {
+            contextParts.push(
+              `CURRENT PROJECT: "${project.title}"\nCONTENT:\n${projectText}\n---`,
+            );
           }
-
-          contextParts.push(
-            `CURRENT PROJECT: "${project.title}"\nCONTENT:\n${projectText.substring(0, 5000)}...\n---`
-          );
         }
       } catch (e) {
         logger.warn(`Failed to fetch project context for ${projectId}`, e);
@@ -124,14 +125,23 @@ export class ChatWithPapersService {
           // We assume if it's a UUID, it might be a local citation
           const localCitation = await prisma.citation.findUnique({
             where: { id: id },
+            select: {
+              user_id: true,
+              title: true,
+              year: true,
+              type: true,
+              abstract: true,
+              matrix_notes: true,
+            },
           });
 
           if (localCitation) {
-            const content =
+            if (localCitation.user_id !== userId) return;
+            const content = (
               localCitation.abstract ||
-              localCitation.notes ||
-              (localCitation.metadata as any)?.tldr ||
-              "[No abstract available]";
+              localCitation.matrix_notes ||
+              "[No abstract available]"
+            ).slice(0, 2000);
 
             contextParts.push(
               `PAPER: "${localCitation.title}" (${localCitation.year || "N.d."})\nSOURCE: ${localCitation.type}\nCONTENT: ${content}\n---`

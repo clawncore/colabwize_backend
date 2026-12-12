@@ -180,13 +180,19 @@ router.get("/:id/overview", async (req: any, res) => {
         where: { workspace_id: id },
         orderBy: { updated_at: "desc" },
         take: 4,
-        include: {
+        select: {
+          id: true,
+          title: true,
+          description: true,
+          status: true,
+          word_count: true,
+          updated_at: true,
           _count: {
             select: { tasks: true },
           },
           collaborators: {
             take: 3,
-            include: {
+            select: {
               user: {
                 select: { id: true, full_name: true, avatar_url: true },
               },

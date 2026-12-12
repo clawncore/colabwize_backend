@@ -80,11 +80,11 @@ export const MapStage: AuditPipelineStage = {
 
         // Strict penalty for broken references
         if (brokenCitations > 0) {
-            job.report!.summary.complianceScore -= (brokenCitations * 15);
+            job.report!.summary.complianceScore = (job.report!.summary.complianceScore ?? 100) - (brokenCitations * 15);
         }
         // Minor penalty for orphans
         if (uncitedReferences > 0) {
-            job.report!.summary.complianceScore -= (uncitedReferences * 2);
+            job.report!.summary.complianceScore = (job.report!.summary.complianceScore ?? 100) - (uncitedReferences * 2);
         }
 
         console.log(`[Stage] MAPPING: Found ${brokenCitations} broken, ${uncitedReferences} orphaned.`);

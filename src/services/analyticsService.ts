@@ -547,4 +547,107 @@ export class AnalyticsService {
       return [];
     }
   }
+
+  /**
+   * Recorded writing sessions and originality scores.
+   * Days with no session are zero. Nothing is estimated.
+   */
+  static async getWritingActivity(userId: string, weeks = 16): Promise<{
+    locked: boolean;
+    rangeStart: string;
+    sessionCount: number;
+    days: Array<{ date: string; sessions: number; minutes: number; edits: number; aiEdits: number }>;
+    weekday: Array<{ name: string; sessions: number; minutes: number }>;
+    hours: Array<{ hour: number; sessions: number }>;
+    scans: Array<{ score: number; classification: string; scannedAt: string; title: string }>;
+  }> {
+    const safeWeeks = Math.min(Math.max(weeks, 4), 26);
+    const end = new Date();
+    end.setHours(0, 0, 0, 0);
+    const mondayOffset = (end.getDay() + 6) % 7;
+    const start = new Date(end);
+    start.setDate(end.getDate() - mondayOffset - (safeWeeks - 1) * 7);
+
+    const dayKey = (date: Date) => {
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, "0");
+      const day = String(date.getDate()).padStart(2, "0");
+      return `${year}-${month}-${day}`;
+    };
+
+    const activities = await prisma.authorshipActivity.findMany({
+      where: {
+        user_id: userId,
+        session_start: { gte: start },
+        project: { workspace_id: null },
+      },
+      select: {
+        session_start: true,
+        time_spent: true,
+        edit_count: true,
+        ai_assisted_edits: true,
+      },
+    });
+
+    const dayMap = new Map<string, { sessions: number; minutes: number; edits: number; aiEdits: number }>();
+    const cursor = new Date(start);
+    while (cursor <= end) {
+      dayMap.set(dayKey(cursor), { sessions: 0, minutes: 0, edits: 0, aiEdits: 0 });
+      cursor.setDate(cursor.getDate() + 1);
+    }
+
+    const weekday = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((name) => ({
+      name,
+      sessions: 0,
+      minutes: 0,
+    }));
+    const hours = Array.from({ length: 24 }, (_, hour) => ({ hour, sessions: 0 }));
+
+    for (const activity of activities) {
+      const when = new Date(activity.session_start);
+      const bucket = dayMap.get(dayKey(when));
+      const minutes = Math.round((activity.time_spent || 0) / 60);
+      if (bucket) {
+        bucket.sessions += 1;
+        bucket.minutes += minutes;
+        bucket.edits += activity.edit_count || 0;
+        bucket.aiEdits += activity.ai_assisted_edits || 0;
+      }
+      const weekdayIndex = (when.getDay() + 6) % 7;
+      weekday[weekdayIndex].sessions += 1;
+      weekday[weekdayIndex].minutes += minutes;
+      hours[when.getHours()].sessions += 1;
+    }
+
+    const scans = await prisma.originalityScan.findMany({
+      where: {
+        user_id: userId,
+        scan_status: "completed",
+        project: { workspace_id: null },
+      },
+      orderBy: { scanned_at: "asc" },
+      take: 40,
+      select: {
+        overall_score: true,
+        classification: true,
+        scanned_at: true,
+        project: { select: { title: true } },
+      },
+    });
+
+    return {
+      locked: false,
+      rangeStart: start.toISOString(),
+      sessionCount: activities.length,
+      days: Array.from(dayMap.entries()).map(([date, value]) => ({ date, ...value })),
+      weekday,
+      hours,
+      scans: scans.map((scan) => ({
+        score: Math.round(scan.overall_score),
+        classification: scan.classification,
+        scannedAt: scan.scanned_at.toISOString(),
+        title: scan.project?.title || "Document",
+      })),
+    };
+  }
 }

@@ -16,6 +16,11 @@ export const MathExtension = Node.create({
             latex: {
                 default: 'x',
             },
+            block: {
+                default: false,
+                parseHTML: (element) => element.getAttribute('data-block') === 'true',
+                renderHTML: (attributes) => attributes.block ? { 'data-block': 'true' } : {},
+            },
         };
     },
 

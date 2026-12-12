@@ -1,8 +1,7 @@
 /**
- * scheduleActivityCleanupTask
- * 
- * Deletes AuthorshipActivity and RealTimeActivity records older than 7 days.
- * Runs daily at 02:00 server time.
+ * Deletes raw real-time activity older than 7 days.
+ * Authorship evidence and authorship activity rows stay. Certificates read
+ * the evidence ledger, and deleting it would erase issued claims.
  */
 import { prisma } from "../lib/prisma";
 import logger from "../monitoring/logger";
@@ -22,16 +21,8 @@ export function scheduleActivityCleanupTask(): void {
         },
       });
 
-      // Delete old authorship activity summaries
-      const deletedAuthorship = await prisma.authorshipActivity.deleteMany({
-        where: {
-          session_start: { lt: cutoff },
-        },
-      });
-
       logger.info("Activity cleanup completed", {
         deletedRealTimeActivities: deletedRealTime.count,
-        deletedAuthorshipActivities: deletedAuthorship.count,
         cutoffDate: cutoff.toISOString(),
       });
     } catch (error: any) {
@@ -45,5 +36,5 @@ export function scheduleActivityCleanupTask(): void {
   // Then every 24 hours
   setInterval(runCleanup, RUN_INTERVAL_MS);
 
-  logger.info("Activity cleanup task scheduled (runs every 24h, 7-day retention)");
+  logger.info("Activity cleanup task scheduled (runs every 24h, raw events only, 7-day retention)");
 }

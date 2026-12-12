@@ -26,11 +26,14 @@ import { Typography } from "@tiptap/extension-typography";
 import { TextStyle } from "@tiptap/extension-text-style";
 import Color from "@tiptap/extension-color";
 import FontFamily from "@tiptap/extension-font-family";
+import Underline from "@tiptap/extension-underline";
+import Link from "@tiptap/extension-link";
 import { generateJSON } from "@tiptap/html";
 import { Window } from "happy-dom";
 import { createHash, randomUUID } from "crypto";
 import * as Y from "yjs";
 import { AuthorshipEvidenceService } from "../../services/authorshipEvidenceService";
+import { countTextDelta } from "../../services/authorshipScore";
 
 // Initialize a DOM environment for Tiptap's generateJSON to work in Node.js
 const dom = new Window();
@@ -63,6 +66,11 @@ import { ImageExtension } from "../../extensions/ImageExtension";
 import { AuthorshipExtension } from "../../extensions/AuthorshipExtension";
 import { BibliographyEntry } from "../../extensions/BibliographyNode";
 import { ColumnLayoutExtension } from "../../extensions/ColumnLayoutExtension";
+import { UserHighlightExtension } from "../../extensions/UserHighlightExtension";
+import { FontSize } from "../../extensions/FontSizeExtension";
+import { TextBlockStyle } from "../../extensions/TextBlockStyleExtension";
+import { PageBreak } from "../../extensions/PageBreakExtension";
+import { Footnote } from "../../extensions/FootnoteExtension";
 
 interface onAuthenticatePayload {
   token: string;
@@ -87,10 +95,19 @@ interface QueuedAuthorshipUpdate {
     clientSessionId?: string;
   };
   receivedAt: Date;
+  firstReceivedAt: Date;
+  maxInsertedChars: number;
+  insertedChars: number;
+  deletedChars: number;
+  updateCount: number;
+  updateHash: string;
 }
 
 // Cache to store content hashes to avoid unnecessary database writes
 const lastStoredContentHashes = new Map<string, string>();
+// Word counts written by this process. A blank snapshot may replace a paper
+// only after this process has already stored that paper's text.
+const lastStoredWordCounts = new Map<string, number>();
 
 /**
  * Detect and collapse whole-document repetition in a Tiptap document JSON.
@@ -140,6 +157,56 @@ export function dedupeTiptapContent(input: any): {
   return { content: input, removed: 0, repetitions: 1 };
 }
 
+export function getCollabExtensions() {
+  return [
+    StarterKit.configure({
+      history: false, // Collaborative mode handles history via Yjs
+    } as any),
+    Table.configure({ resizable: true }),
+    TableRow,
+    TableHeader,
+    TableCell,
+    TaskList,
+    TaskItem.configure({ nested: true }),
+    Superscript,
+    Subscript,
+    HighlightExtension,
+    TextAlign.configure({ types: ["heading", "paragraph"] }),
+    Typography,
+    TextStyle,
+    Color,
+    FontFamily,
+    Underline,
+    Link.configure({ openOnClick: false }),
+    UserHighlightExtension,
+    FontSize,
+    TextBlockStyle,
+    PageBreak,
+    Footnote,
+    AITrackingExtension,
+    AuthorBlockExtension,
+    AuthorExtension,
+    CalloutBlockExtension,
+    CitationNode,
+    CoverPageExtension,
+    CustomCodeBlockExtension,
+    EnhancedFigureNode,
+    GrammarExtension,
+    KeywordsExtension,
+    ListExtension,
+    MathExtension,
+    PlaceholderMarkExtension,
+    PricingTableExtension,
+    QuoteBlockExtension,
+    SectionExtension,
+    VisualElementExtension,
+    ImageExtension,
+    AuthorshipExtension,
+    BibliographyEntry,
+    ColumnLayoutExtension,
+  ];
+}
+
 export class HocuspocusCollaborationServer {
   private server: Hocuspocus;
   private wss: WebSocketServer;
@@ -147,49 +214,10 @@ export class HocuspocusCollaborationServer {
   private updateQueue = new Map<string, QueuedAuthorshipUpdate>();
   private isProcessingQueue = false;
   private updateQueueTimer: NodeJS.Timeout | null = null;
+  private documentText = new Map<string, string>();
 
   private getExtensions() {
-    return [
-      StarterKit.configure({
-        history: false, // Collaborative mode handles history via Yjs
-      } as any),
-      Table.configure({ resizable: true }),
-      TableRow,
-      TableHeader,
-      TableCell,
-      TaskList,
-      TaskItem.configure({ nested: true }),
-      Superscript,
-      Subscript,
-      HighlightExtension, // Replaces standard Highlight with citation-highlight
-      TextAlign.configure({ types: ["heading", "paragraph"] }),
-      Typography,
-      TextStyle,
-      Color,
-      FontFamily,
-      // Custom Extensions (Synchronized)
-      AITrackingExtension,
-      AuthorBlockExtension,
-      AuthorExtension,
-      CalloutBlockExtension,
-      CitationNode,
-      CoverPageExtension,
-      CustomCodeBlockExtension,
-      EnhancedFigureNode,
-      GrammarExtension,
-      KeywordsExtension,
-      ListExtension,
-      MathExtension,
-      PlaceholderMarkExtension,
-      PricingTableExtension,
-      QuoteBlockExtension,
-      SectionExtension,
-      VisualElementExtension,
-      ImageExtension,
-      AuthorshipExtension,
-      BibliographyEntry,
-      ColumnLayoutExtension,
-    ];
+    return getCollabExtensions();
   }
 
   private calculateWordCount(content: any): number {
@@ -329,19 +357,23 @@ export class HocuspocusCollaborationServer {
                 fullDupe,
               },
             );
-            return TiptapTransformer.extensions(extensions as any).toYdoc(
+            const ydoc = TiptapTransformer.extensions(extensions as any).toYdoc(
               content,
               "default",
             );
+            self.rememberPlainText(projectId, ydoc);
+            return ydoc;
           } else if (project) {
             logger.info(
               `Project ${projectId} exists but content is empty, returning default structure`,
             );
             // Return empty project structure if project exists but content is null
-            return TiptapTransformer.extensions(extensions as any).toYdoc(
+            const ydoc = TiptapTransformer.extensions(extensions as any).toYdoc(
               { type: "doc", content: [{ type: "paragraph" }] },
               "default",
             );
+            self.rememberPlainText(projectId, ydoc);
+            return ydoc;
           } else {
             logger.warn(`Project ${projectId} not found in database`);
           }
@@ -407,50 +439,45 @@ export class HocuspocusCollaborationServer {
             return;
           }
 
+          // A refresh can connect an empty Y.Doc before the saved paper arrives.
+          // Refuse that first blank write when Postgres already has the manuscript.
+          // A later write in this same process may store a real deletion.
+          const rememberedWords = lastStoredWordCounts.get(projectId);
+          if (wordCount === 0 && rememberedWords === undefined) {
+            const existing = await prisma.project.findUnique({
+              where: { id: projectId },
+              select: { word_count: true },
+            });
+            if ((existing?.word_count ?? 0) > 20) {
+              logger.warn(
+                "Skipped blank collaboration snapshot over an existing manuscript",
+                { projectId, storedWords: existing?.word_count },
+              );
+              return;
+            }
+          }
+
+          logger.info(`Storing document ${projectId} without reading it back`);
+
+          // updateMany writes the manuscript and returns a count. A find/update
+          // that selects content pulls the whole JSON out of Postgres on every
+          // save, which is the egress this path used to spend. The in-memory
+          // hash above already skipped an unchanged document.
+          const stored = await prisma.project.updateMany({
+            where: { id: projectId },
+            data: {
+              content: content,
+              word_count: wordCount,
+              updated_at: new Date(),
+            },
+          });
+
+          if (stored.count === 0) {
+            throw new Error(`Project not found: ${projectId}`);
+          }
+
           lastStoredContentHashes.set(projectId, contentHash);
-
-          logger.info(`Starting database transaction for ${projectId}`);
-
-          // Use a database transaction to ensure consistency
-          // Increased timeout to 30s to handle database latency spikes
-          await prisma.$transaction(
-            async (tx: any) => {
-              const current = await tx.project.findUnique({
-                where: { id: projectId },
-                select: { id: true, content: true, updated_at: true },
-              });
-
-              if (!current) {
-                throw new Error(`Project not found: ${projectId}`);
-              }
-
-              const currentContentHash = JSON.stringify(current.content);
-
-              // Check if content has changed since we last read it (to detect parallel saves)
-              if (currentContentHash !== lastHash && lastHash !== undefined) {
-                logger.warn(
-                  "Parallel save detected in onStoreDocument - Hocuspocus overwriting",
-                  {
-                    projectId,
-                    timestamp: new Date().toISOString(),
-                  },
-                );
-              }
-
-              // Update the project with new content and updated word count
-              await tx.project.update({
-                where: { id: projectId },
-                data: {
-                  content: content,
-                  word_count: wordCount,
-                  updated_at: new Date(),
-                },
-              });
-            },
-            {
-              timeout: 30000, // 30 seconds
-            },
-          );
+          lastStoredWordCounts.set(projectId, wordCount);
 
           logger.info("Document stored in database (no version created)", {
             projectId,
@@ -484,12 +511,13 @@ export class HocuspocusCollaborationServer {
           return;
         }
 
-        self.queueAuthorshipUpdate({
+        self.recordObservedDelta(
           projectId,
-          documentName: data.documentName,
+          data.documentName,
+          data.document,
+          (data as { update?: Uint8Array }).update,
           context,
-          receivedAt: new Date(),
-        });
+        );
       },
       async onAuthenticate(data: onAuthenticatePayload) {
         const { token, documentName, parameters } = data;
@@ -935,6 +963,7 @@ export class HocuspocusCollaborationServer {
 
       async onDisconnect(data: onDisconnectPayload) {
         const { documentName, socketId, context } = data;
+        void self.processUpdateQueue();
         const disconnectContext = (context || {}) as {
           id?: string;
           serverSessionId?: string;
@@ -1097,61 +1126,98 @@ export class HocuspocusCollaborationServer {
     return this.server;
   }
 
-  private queueAuthorshipUpdate(update: QueuedAuthorshipUpdate) {
-    const queueKey = `${update.projectId}:${update.context.id}:${update.context.serverSessionId}`;
-    this.updateQueue.set(queueKey, update);
+  private rememberPlainText(projectId: string, document: Y.Doc) {
+    this.documentText.set(projectId, plainTextFromYDoc(document));
+  }
 
-    if (this.updateQueueTimer) {
-      clearTimeout(this.updateQueueTimer);
+  private recordObservedDelta(
+    projectId: string,
+    documentName: string,
+    document: Y.Doc,
+    update: Uint8Array | undefined,
+    context: QueuedAuthorshipUpdate["context"],
+  ) {
+    const next = plainTextFromYDoc(document);
+    const previous = this.documentText.get(projectId);
+    this.documentText.set(projectId, next);
+    if (previous === undefined) return;
+
+    const delta = countTextDelta(previous, next);
+    if (!delta || (delta.inserted === 0 && delta.deleted === 0)) return;
+
+    const updateHash = createHash("sha256")
+      .update(update && update.byteLength > 0 ? Buffer.from(update) : Buffer.from(`${delta.inserted}:${delta.deleted}`))
+      .digest("hex");
+    const queueKey = `${projectId}:${context.id}:${context.serverSessionId}`;
+    const existing = this.updateQueue.get(queueKey);
+
+    if (existing) {
+      existing.insertedChars += delta.inserted;
+      existing.maxInsertedChars = Math.max(existing.maxInsertedChars, delta.inserted);
+      existing.deletedChars += delta.deleted;
+      existing.updateCount += 1;
+      existing.updateHash = updateHash;
+      existing.receivedAt = new Date();
+    } else {
+      this.updateQueue.set(queueKey, {
+        projectId,
+        documentName,
+        context,
+        receivedAt: new Date(),
+        firstReceivedAt: new Date(),
+        maxInsertedChars: delta.inserted,
+        insertedChars: delta.inserted,
+        deletedChars: delta.deleted,
+        updateCount: 1,
+        updateHash,
+      });
     }
 
+    this.scheduleAuthorshipFlush();
+  }
+
+  private scheduleAuthorshipFlush() {
+    if (this.updateQueueTimer) return;
     this.updateQueueTimer = setTimeout(() => {
+      this.updateQueueTimer = null;
       void this.processUpdateQueue();
     }, 5000);
   }
 
-  private hashYjsDocument(document: Y.Doc): string {
-    const stateVector = Y.encodeStateVector(document);
-    return createHash("sha256")
-      .update(Buffer.from(stateVector))
-      .digest("hex");
-  }
-
   private async processUpdateQueue() {
-    if (this.isProcessingQueue) return;
+    if (this.isProcessingQueue) {
+      this.scheduleAuthorshipFlush();
+      return;
+    }
     this.isProcessingQueue = true;
 
-    try {
-      const queuedUpdates = Array.from(this.updateQueue.values());
-      this.updateQueue.clear();
+    const queuedUpdates = Array.from(this.updateQueue.values());
+    this.updateQueue.clear();
+    if (this.updateQueueTimer) {
+      clearTimeout(this.updateQueueTimer);
       this.updateQueueTimer = null;
+    }
 
+    try {
       for (const updateData of queuedUpdates) {
         try {
-          logger.debug("Processing queued update", {
-            projectId: updateData.projectId,
-            timestamp: updateData.receivedAt.toISOString(),
-          });
-
-          const document = await this.server.documents.get(updateData.projectId);
-          if (!document) {
-            logger.warn("Skipping authorship update evidence: document not loaded", {
-              projectId: updateData.projectId,
-            });
-            continue;
-          }
-
-          const updateHash = this.hashYjsDocument(document);
           await AuthorshipEvidenceService.recordServerObservedEdit({
             projectId: updateData.projectId,
             userId: updateData.context.id || "",
             sessionId: updateData.context.serverSessionId || "",
             clientSessionId: updateData.context.clientSessionId,
-            updateHash,
+            updateHash: updateData.updateHash,
+            receivedAt: updateData.receivedAt,
+            insertedChars: updateData.insertedChars,
+            deletedChars: updateData.deletedChars,
+            editCount: updateData.updateCount,
             payload: {
               documentName: updateData.documentName,
               serverReceivedAt: updateData.receivedAt.toISOString(),
-              evidenceKind: "hocuspocus_state_vector",
+              firstReceivedAt: updateData.firstReceivedAt.toISOString(),
+              maxInsertedChars: updateData.maxInsertedChars,
+              evidenceKind: "yjs_update",
+              updateCount: updateData.updateCount,
             },
           });
         } catch (error) {
@@ -1171,6 +1237,36 @@ export class HocuspocusCollaborationServer {
       });
     } finally {
       this.isProcessingQueue = false;
+      if (this.updateQueue.size > 0) this.scheduleAuthorshipFlush();
     }
   }
+}
+
+function plainTextFromYDoc(document: Y.Doc): string {
+  return readXmlText(document.getXmlFragment("default"));
+}
+
+function readXmlText(node: Y.XmlFragment | Y.XmlElement): string {
+  let text = "";
+  node.forEach((child) => {
+    if (child instanceof Y.XmlText) {
+      // XmlText.toString() serializes inline marks as XML tags.
+      const operations: Array<{ insert?: unknown }> = child.toDelta();
+      for (const { insert } of operations) {
+        if (typeof insert === "string") text += insert;
+      }
+      return;
+    }
+    if (child instanceof Y.XmlElement) {
+      text += readXmlText(child);
+      if (
+        child.nodeName === "paragraph" ||
+        child.nodeName === "heading" ||
+        child.nodeName === "listItem"
+      ) {
+        text += "\n";
+      }
+    }
+  });
+  return text;
 }

@@ -129,6 +129,15 @@ function convertInline(nodes: TiptapNode[] | undefined): InlineNode[] {
       out.push(math);
       continue;
     }
+    if (node.type === "footnote") {
+      const number = node.attrs?.footnoteNumber ?? "";
+      const note = str(node.attrs?.text);
+      out.push({
+        type: "text",
+        text: note ? `[${number}: ${note}]` : `[${number}]`,
+      });
+      continue;
+    }
     if (node.type === "hardBreak") {
       out.push({ type: "hardBreak" });
       continue;
@@ -191,7 +200,7 @@ function convertFigure(
       figure.title = str(image.attrs?.title);
       figure.width = image.attrs?.width as string | number | undefined;
     }
-  } else {
+  } else if (!str(node.attrs?.src)) {
     findings.push({
       severity: "warning",
       code: "figure_without_image",
@@ -200,6 +209,23 @@ function convertFigure(
     });
   }
   if (caption) figure.caption = caption;
+  if (!figure.src && str(node.attrs?.src)) {
+    const src = str(node.attrs?.src)!;
+    const assetId = `asset-${assets.length + 1}`;
+    assets.push({
+      id: assetId,
+      ...(str(node.attrs?.alt) ? { caption: str(node.attrs?.alt) } : {}),
+      ...(num(node.attrs?.width) ? { width: num(node.attrs?.width) } : {}),
+    });
+    figure.src = src;
+    figure.alt = str(node.attrs?.alt);
+    figure.width = node.attrs?.width as string | number | undefined;
+  }
+  if (!caption && str(node.attrs?.caption)) {
+    figure.caption = [
+      { type: "paragraph", content: [{ type: "text", text: str(node.attrs?.caption)! }] },
+    ];
+  }
   if (str(node.attrs?.span)) figure.span = str(node.attrs?.span);
   if (str(node.attrs?.style)) figure.style = str(node.attrs?.style);
   return figure;

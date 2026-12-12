@@ -10,6 +10,7 @@ export interface CitationPair {
         end: number;
         patternType: string;
         context?: string;
+        citationId?: string;
     };
     reference: {
         rawText: string;
@@ -18,6 +19,9 @@ export interface CitationPair {
         extractedAuthor?: string;
         extractedYear?: number;
         extractedDOI?: string;
+        libraryId?: string;
+        journal?: string;
+        abstract?: string;
     } | null;
 }
 
