@@ -273,7 +273,7 @@ export class BillingGateway {
         // that offers the manual "buy credits" path.
         throw new BillingError(
           "INSUFFICIENT_CREDITS",
-          `You've reached your ${plan} plan limit for ${feature}. Enable auto-use credits, or buy credits to continue.`,
+          `You've used this month's ${featureLabel(feature)} on the ${plan} plan. Turn on automatic credits, or buy credits to continue.`,
           { feature, plan, upgrade_url: "/pricing", buy_credits_url: "/dashboard/credits" },
         );
       }
@@ -292,7 +292,7 @@ export class BillingGateway {
         const balance = await CreditService.getBalance(userId);
         throw new BillingError(
           "INSUFFICIENT_CREDITS",
-          `You've reached your plan limit and don't have enough credits to run ${feature}. Buy more credits to continue.`,
+          `You've used this month's ${featureLabel(feature)}, and your credit balance is empty. Add credits to continue.`,
           {
             feature,
             plan,
@@ -460,6 +460,24 @@ export class BillingGateway {
 }
 
 // ---- helpers ----
+
+const FEATURE_LABELS: Record<string, string> = {
+  ai_chat: "research assistant chats",
+  chat: "research assistant chats",
+  ai_web_search: "web searches",
+  paper_search: "paper searches",
+  citation_audit: "citation checks",
+  citation_check: "citation checks",
+  rephrase: "rewrites",
+  scan: "scans",
+  certificate: "certificates",
+  create_project: "new projects",
+  publish_export: "exports",
+};
+
+export function featureLabel(feature: string): string {
+  return FEATURE_LABELS[feature] || feature.replace(/_/g, " ");
+}
 
 export function mapFeatureKey(feature: string): string {
   const map: Record<string, string> = {

@@ -1,6 +1,7 @@
 import axios from "axios";
 import logger from "../monitoring/logger";
 import { AcademicPaper } from "./semanticScholarService";
+import { normalizeDoi } from "./paperSearch/doi";
 
 export class ArxivService {
   /**
@@ -11,12 +12,12 @@ export class ArxivService {
     limit: number = 5,
   ): Promise<AcademicPaper[]> {
     try {
-      const response = await axios.get(`http://export.arxiv.org/api/query`, {
+      const response = await axios.get(`https://export.arxiv.org/api/query`, {
         params: {
-          search_query: `ti:"${query}" OR abs:"${query}"`,
+          search_query: query,
           max_results: limit,
         },
-        timeout: 25000, // ArXiv can be slow; give it 25s
+        timeout: 8000,
       });
 
       const xmlText = response.data;
@@ -34,28 +35,39 @@ export class ArxivService {
     const abstract =
       entry.match(/<summary>([\s\S]*?)<\/summary>/)?.[1]?.trim() || "";
     const id = entry.match(/<id>([\s\S]*?)<\/id>/)?.[1]?.trim() || "";
+    const doi = entry.match(/<arxiv:doi>([\s\S]*?)<\/arxiv:doi>/)?.[1]?.trim();
 
     // Extract authors
     const authorMatches = entry.matchAll(/<name>(.*?)<\/name>/g);
     const authors = Array.from(authorMatches, (match) => match[1]);
 
     // ArXiv ID contains year info (e.g., 2107.12345 -> 2021)
-    let year = new Date().getFullYear();
-    const arxivIdMatch = id.match(/\/(\d{2})(\d{2})\./);
-    if (arxivIdMatch) {
-      const yearPrefix = parseInt(arxivIdMatch[1]);
-      year = yearPrefix >= 90 ? 1900 + yearPrefix : 2000 + yearPrefix;
+    let year = 0;
+    const published = entry.match(/<published>(\d{4})/)?.[1];
+    if (published) {
+      year = parseInt(published, 10);
+    } else {
+      const arxivIdMatch = id.match(/\/(\d{2})(\d{2})\./);
+      if (arxivIdMatch) {
+        const yearPrefix = parseInt(arxivIdMatch[1], 10);
+        year = yearPrefix >= 90 ? 1900 + yearPrefix : 2000 + yearPrefix;
+      }
     }
 
+    const arxivId = id.split("/").pop() || id;
     return {
-      id: id.split("/").pop() || id,
-      externalId: id.split("/").pop() || id, // Required by aggregator in paperDiscoveryService
-      title: title.replace(/\n/g, " "),
-      authors: authors.slice(0, 5),
-      year: year,
-      abstract: abstract.replace(/\n/g, " "),
+      id: arxivId,
+      externalId: arxivId,
+      title: title.replace(/\s+/g, " "),
+      authors: authors.slice(0, 25),
+      year,
+      abstract: abstract.replace(/\s+/g, " "),
       url: id,
       citationCount: 0,
+      doi: normalizeDoi(doi) ?? undefined,
+      openAccess: true,
+      peerReviewed: false,
+      publicationTypes: ["preprint"],
       source: "arxiv",
     };
   }

@@ -53,10 +53,10 @@ export class PaperRecommendationService {
         return cached;
       }
 
-      // Use existing PaperDiscoveryService
       const papers = await PaperDiscoveryService.searchPapers(
         query,
-        options.maxResults || 10
+        0,
+        options.maxResults || 10,
       );
 
       // Apply filters

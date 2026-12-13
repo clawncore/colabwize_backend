@@ -1,6 +1,7 @@
 import { prisma } from "../lib/prisma";
 import logger from "../monitoring/logger";
-import SecretsService from "./secrets-service";
+import { AcademicSearchService } from "./academicSearchService";
+import type { AcademicPaper } from "./semanticScholarService";
 // Node.js 20+ has native fetch globally available — no import needed
 
 // Interfaces for internal use
@@ -52,208 +53,42 @@ export class PaperDiscoveryService {
   private static BASE_URL = "https://api.openalex.org/works";
 
   /**
-   * Search for papers using OpenAlex API
-   */
-  /*
-   * Federated Search across multiple engines
+   * Search through the shared academic ranking pipeline.
    */
   static async searchPapers(
     query: string,
     offset: number = 0,
     limit: number = 10,
   ): Promise<PaperSearchResult[]> {
-    try {
-      logger.info(`Starting federated search for: ${query}`);
-      const limitPerSource = Math.ceil(limit / 2); // Fetch slightly more to account for dedup
-
-      const promises = [
-        // Source 1: OpenAlex (Original)
-        this.openAlexSearch(query, offset, limitPerSource),
-        // Source 2: ArXiv (Preprints)
-        import("./arxivService.js").then((m) =>
-          m.ArxivService.searchPapers(query, limitPerSource),
-        ),
-        // Source 3: Semantic Scholar (Covers ScienceDirect, Wiley, IEEE, etc.)
-        import("./semanticScholarService.js").then((m) =>
-          m.SemanticScholarService.searchPapers(query, limitPerSource),
-        ),
-        // Source 4: PubMed (Medical)
-        import("./pubmedService.js").then((m) =>
-          m.PubmedService.searchPapers(query, limitPerSource),
-        ),
-        // Source 5: Google Scholar (via SerpApi)
-        import("./searchService.js").then((m) =>
-          m.SearchService.scholarSearch(
-            "system_fallback",
-            query,
-            limitPerSource,
-            offset,
-          ),
-        ),
-        // Source 6: CrossRef (Validation & Metadata)
-        import("./crossRefService.js").then((m) =>
-          m.CrossRefService.searchPapers(query, limitPerSource),
-        ),
-      ];
-
-      const results = await Promise.allSettled(promises);
-
-      // 2. Aggregate Results
-      let allPapers: PaperSearchResult[] = [];
-
-      results.forEach((result, index) => {
-        if (result.status === "fulfilled" && Array.isArray(result.value)) {
-          // Normalize and add Source Badge if missing
-          const papers = result.value.map((p) => {
-            // Calculate score if missing or invalid
-            let score = p.confidenceScore;
-            if (!score || typeof score.status !== "string") {
-              score = this.calculateConfidenceScore(p);
-            }
-
-            return {
-              ...p,
-              doi:
-                p.doi ||
-                (p.externalId?.startsWith("10.") ? p.externalId : undefined),
-              confidenceScore: score,
-            } as PaperSearchResult;
-          });
-          allPapers = [...allPapers, ...papers];
-        } else {
-          logger.warn(`Source ${index} failed or returned empty.`);
-        }
-      });
-
-      // 3. Fallback to Mock if absolutely no results (Network offline?)
-      if (allPapers.length === 0) {
-        logger.info(`No papers found for query: ${query}`);
-        return [];
-      }
-
-      // 4. Deduplication (by DOI or normalized Title)
-      // 4. Deduplication (by DOI or normalized Title)
-      const uniquePapers = new Map<string, PaperSearchResult>();
-
-      allPapers.forEach((p) => {
-        // Create normalization key
-        const key = p.doi || p.title.toLowerCase().replace(/[^a-z0-9]/g, "");
-
-        if (!uniquePapers.has(key)) {
-          uniquePapers.set(key, p);
-        } else {
-          // Merge Metadata: Prefer better data from other sources
-          const existing = uniquePapers.get(key)!;
-
-          // If existing has no abstract but new one does, take new one's abstract
-          if (!existing.abstract && p.abstract) existing.abstract = p.abstract;
-
-          // If existing has no venue but new one does, take new one's venue
-          if (!existing.venue && p.venue) existing.venue = p.venue;
-
-          // If existing has no authors but new one does
-          if (
-            (!existing.authors || existing.authors.length === 0) &&
-            p.authors &&
-            p.authors.length > 0
-          ) {
-            existing.authors = p.authors;
-          }
-
-          // Take the year if missing
-          if (!existing.year && p.year) existing.year = p.year;
-
-          // Merge PDF/URL as before
-          if (!existing.openAccessPdf && p.openAccessPdf)
-            existing.openAccessPdf = p.openAccessPdf;
-          if (!existing.url && p.url) existing.url = p.url;
-
-          // Take higher citation count
-          if ((p.citationCount || 0) > (existing.citationCount || 0)) {
-            existing.citationCount = p.citationCount;
-          }
-        }
-      });
-
-      // 5. Post-Processing & Filtering
-      let finalResults = Array.from(uniquePapers.values());
-
-      // Filter out Low-Quality Results
-      // If a paper has NO abstract AND NO venue/journal, it's likely a bad metadata record (e.g. from CrossRef)
-      // Exception: If we have very few results, maybe keep them, but generally we want to hide them.
-      if (finalResults.length > 5) {
-        finalResults = finalResults.filter((p) => {
-          const hasAbstract = p.abstract && p.abstract.length > 50; // Minimal length check
-          const hasVenue = p.venue && p.venue.trim().length > 0;
-          const hasCitations = (p.citationCount || 0) > 0;
-
-          // Keep if it has abstract OR (venue AND citations)
-          // Drop if it's just a title and year
-          if (hasAbstract) return true;
-          if (hasVenue && hasCitations) return true;
-
-          return false;
-        });
-      }
-
-      // 6. Sort and Return
-      return finalResults
-        .sort((a, b) => (b.year || 0) - (a.year || 0)) // Sort by recent first
-        .slice(0, limit);
-    } catch (error: any) {
-      logger.error("Error searching papers:", error);
-      return [];
-    }
+    const papers = await AcademicSearchService.searchPapers(query, limit, { offset });
+    return papers.map((paper) => this.toSearchResult(paper));
   }
 
-  // Renamed original searchPapers to openAlexSearch for clarity
-  private static async openAlexSearch(
-    query: string,
-    offset: number,
-    limit: number,
-  ): Promise<PaperSearchResult[]> {
-    try {
-      const apiKey = process.env.OPENALEX_API_KEY || ""; // OpenAlex doesn't require a key but you can use one. Since getOpenAlexApiKey isn't on SecretsService we'll just pull env.
-      const headers: any = {};
-      if (apiKey) headers["x-api-key"] = apiKey;
-
-      const fields =
-        "paperId,title,abstract,authors,year,venue,citationCount,url,isOpenAccess,openAccessPdf,publicationTypes,tldr";
-      const searchUrl = `${this.BASE_URL}/search?query=${encodeURIComponent(query)}&offset=${offset}&limit=${limit}&fields=${fields}`;
-
-      const response = await fetch(searchUrl, { headers });
-      if (!response.ok) return [];
-
-      const data: any = await response.json();
-      if (!data.data) return [];
-
-      return data.data.map((item: any) => ({
-        externalId: item.paperId,
-        title: item.title,
-        abstract: item.abstract,
-        authors:
-          item.authors?.map((a: any) => ({
-            name: a.name,
-            authorId: a.authorId,
-          })) || [],
-        year: item.year,
-        venue: item.venue,
-        citationCount: item.citationCount,
-        url: item.url,
-        openAccessPdf: item.openAccessPdf?.url || null,
-        publicationTypes: item.publicationTypes || [],
-        tldr: item.tldr || null,
-        source: "Semantic Scholar",
-        confidenceScore: this.calculateConfidenceScore({
-          year: item.year,
-          citationCount: item.citationCount,
-          publicationTypes: item.publicationTypes || [],
-          venue: item.venue,
-        } as any),
-      }));
-    } catch (e) {
-      return [];
-    }
+  private static toSearchResult(paper: AcademicPaper): PaperSearchResult {
+    const relevance = paper.relevanceScore ?? 0;
+    const status = relevance >= 80 ? "strong" : relevance >= 60 ? "good" : relevance >= 40 ? "weak" : "poor";
+    return {
+      title: paper.title,
+      paperId: paper.id,
+      abstract: paper.abstract ?? null,
+      authors: (paper.authors || []).map((name) => ({ name })),
+      year: paper.year || null,
+      venue: paper.venue || paper.journal || null,
+      citationCount: paper.citationCount ?? null,
+      externalId: paper.externalId || paper.id,
+      doi: paper.doi,
+      url: paper.url || null,
+      openAccessPdf: paper.openAccessPdf ?? null,
+      publicationTypes: paper.publicationTypes,
+      source: paper.source,
+      confidenceScore: {
+        score: Math.min(100, relevance),
+        status,
+        recencyScore: 0,
+        qualityScore: Math.min(100, relevance),
+        warnings: paper.retracted ? ["Retracted"] : [],
+      },
+    };
   }
 
   /**

@@ -3,6 +3,7 @@ import { prisma } from "../lib/prisma";
 import { SubscriptionService } from "./subscriptionService";
 import SecretsService from "./secrets-service";
 import { BillingGateway, BillingError } from "../billing/BillingGateway";
+import { normalizeDoi } from "./paperSearch/doi";
 // Node.js 20+ has native fetch globally available — no import needed
 
 interface SearchResult {
@@ -240,6 +241,7 @@ export class SearchService {
         citationCount: result.inline_links?.cited_by?.total || 0,
         url: result.link || null,
         openAccessPdf: result.resources?.[0]?.link || null,
+        doi: scholarDoi(result) || undefined,
         publicationTypes: ["Journal Article"],
         source: "Google Scholar",
       }));
@@ -369,4 +371,19 @@ export class SearchService {
       throw new Error("Failed to fetch research sources");
     }
   }
+}
+
+function scholarDoi(result: {
+  link?: string;
+  snippet?: string;
+  title?: string;
+  resources?: { link?: string }[];
+}): string | null {
+  const haystack = [
+    result.link,
+    result.resources?.[0]?.link,
+    result.snippet,
+    result.title,
+  ].filter((part): part is string => Boolean(part)).join(" ");
+  return normalizeDoi(haystack);
 }
