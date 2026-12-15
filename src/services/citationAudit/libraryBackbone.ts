@@ -73,7 +73,17 @@ export async function resolveLibraryPairs(
   const rows = ids.length
     ? await prisma.citation.findMany({ where: { project_id: projectId, id: { in: ids } } })
     : [];
-  const byId = new Map(rows.map((row) => {
+  const byId = new Map<string, LibraryCitation>(rows.map((row: {
+    id: string;
+    title: string;
+    authors: unknown;
+    author: string | null;
+    year: number | null;
+    doi: string | null;
+    url: string | null;
+    journal: string | null;
+    abstract: string | null;
+  }) => {
     const record: LibraryCitation = {
       id: row.id,
       title: row.title,
@@ -86,11 +96,11 @@ export async function resolveLibraryPairs(
       raw: "",
     };
     record.raw = recordLine(record);
-    return [row.id, record] as const;
+    return [row.id, record];
   }));
 
   return citations.map((cite) => {
-    const library = cite.citationId ? byId.get(cite.citationId) : undefined;
+    const library: LibraryCitation | undefined = cite.citationId ? byId.get(cite.citationId) : undefined;
     return {
       inline: {
         text: cite.text,

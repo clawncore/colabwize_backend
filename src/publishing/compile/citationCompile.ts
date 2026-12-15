@@ -193,6 +193,20 @@ export async function compileDocumentCitations(
   const rows = await prisma.citation.findMany({
     where: { project_id: projectId, id: { in: wanted } },
   });
-  const items = rows.map((row) => rowToCsl(row, row.id));
+  const items = rows.map((row: {
+    id: string;
+    title: string;
+    authors: unknown;
+    author: string | null;
+    year: number | null;
+    type: string | null;
+    doi: string | null;
+    url: string | null;
+    volume: string | null;
+    issue: string | null;
+    pages: string | null;
+    publisher: string | null;
+    journal: string | null;
+  }) => rowToCsl(row, row.id));
   return applyCompiledCitations(doc, items, styleId);
 }

@@ -89,6 +89,12 @@ export const ALIAS_SIGNATURES: Record<EmailSender, SignatureProfile> = {
     title: "Platform Notifications",
     email: "notifications@colabwize.com",
     department: "Platform"
+  },
+  SUBMISSIONS: {
+    name: "ColabWize Submissions",
+    title: "Review Submissions",
+    email: "submissions@colabwize.com",
+    department: "Reviews & Submissions"
   }
 };
 

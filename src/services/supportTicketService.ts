@@ -97,7 +97,7 @@ export class SupportTicketService {
           created_at: "desc",
         },
       });
-      return await Promise.all(tickets.map((ticket) => this.resolveAttachment(ticket)));
+      return await Promise.all(tickets.map((ticket: SupportTicket) => this.resolveAttachment(ticket)));
     } catch (error) {
       logger.error("Error fetching user tickets:", error);
       throw new Error("Failed to fetch user tickets");

@@ -1,6 +1,7 @@
 import { randomInt, randomUUID, createHmac, timingSafeEqual } from "node:crypto";
 import { Resolver } from "node:dns/promises";
 import { Router, type Request } from "express";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../../lib/prisma";
 import { authenticateExpressRequest } from "../../middleware/auth";
@@ -109,7 +110,7 @@ router.post("/email/initiate", async (req, res, next) => {
       res.status(422).json({ message: "Could not verify mail service for this domain." }); return;
     }
 
-    const issued = await prisma.$transaction(async (tx) => {
+    const issued = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"academic:user:" + id}, 0))`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"academic:email:" + emailKey}, 0))`;
       const [quota] = await tx.$queryRaw<{ user_count: bigint; email_count: bigint }[]>`
@@ -154,7 +155,7 @@ router.post("/email/confirm", async (req, res, next) => {
   try {
     const institution = await institutionFor(email);
     if (!institution) { res.status(422).json({ message: "This email domain is outside the academic registry." }); return; }
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"academic:user:" + id}, 0))`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"academic:email:" + emailKey}, 0))`;
       const [challenge] = await tx.$queryRaw<Challenge[]>`

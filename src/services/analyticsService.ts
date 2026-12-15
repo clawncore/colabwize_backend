@@ -642,7 +642,12 @@ export class AnalyticsService {
       days: Array.from(dayMap.entries()).map(([date, value]) => ({ date, ...value })),
       weekday,
       hours,
-      scans: scans.map((scan) => ({
+      scans: scans.map((scan: {
+        overall_score: number;
+        classification: string | null;
+        scanned_at: Date;
+        project: { title: string } | null;
+      }) => ({
         score: Math.round(scan.overall_score),
         classification: scan.classification,
         scannedAt: scan.scanned_at.toISOString(),

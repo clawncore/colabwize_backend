@@ -353,7 +353,7 @@ export class ExternalVerificationService {
                     for (const paper of openAlexHits) {
                         paper.similarity = this.compareStrings(title, (paper.title || "").toLowerCase());
                     }
-                    openAlexHits.sort((a, b) => (b.similarity || 0) - (a.similarity || 0));
+                    openAlexHits.sort((a: { similarity?: number }, b: { similarity?: number }) => (b.similarity || 0) - (a.similarity || 0));
                     if ((openAlexHits[0].similarity || 0) >= 0.45) {
                         bestMatch = { ...openAlexHits[0], database: "openalex" };
                         apiResults = openAlexHits;

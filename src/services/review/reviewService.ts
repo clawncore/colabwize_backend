@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { sendEmail } from "../email/baseMailer";
 import { buildEmailHtml } from "../email/emailLayout";
 import jwt from "jsonwebtoken";
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import { prisma as applicationPrisma } from "../../lib/prisma";
 import logger from "../../monitoring/logger";
 import { SecretsService } from "../secrets-service";
@@ -448,7 +448,7 @@ async function auditLog(
         actor_id: actorId,
         actor_ip: actorIp,
         actor_ua: actorUa,
-        metadata: metadata || undefined,
+        metadata: (metadata || undefined) as Prisma.InputJsonValue | undefined,
       },
     });
   } catch (error) {
@@ -1811,11 +1811,16 @@ export const ReviewService = {
     const reviews = profile.sessions.map((s) => {
       const pass = s.session.pass;
       const round = pass.round;
-      const expired = Boolean(pass.expires_at && pass.expires_at.getTime() < now) && !pass.submitted_at;
+      const expired = Boolean(pass.expires_at && pass.expires_at.getTime() < now.getTime()) && !pass.submitted_at;
       const revoked = Boolean(pass.revoked_at);
       const submitted = Boolean(pass.submitted_at);
       const structure = round.structure && typeof round.structure === "object" && !Array.isArray(round.structure)
-        ? round.structure as { supervisorName?: string | null; supervisorEmail?: string | null }
+        ? round.structure as {
+            supervisorName?: string | null;
+            supervisorEmail?: string | null;
+            reviewBy?: string | null;
+            writingReplay?: unknown;
+          }
         : {};
       return {
         passId: pass.id,
@@ -1830,10 +1835,10 @@ export const ReviewService = {
         expired: expired,
         revoked: revoked,
         createdAt: round.created_at,
-        reviewBy: round.structure?.reviewBy || null,
+        reviewBy: structure.reviewBy || null,
         markCount: round._count?.annotations || 0,
         studentName: s.session.reviewer_name,
-        hasAuthorshipProof: Boolean(round.writing_replay || round.structure?.writingReplay),
+        hasAuthorshipProof: Boolean(round.writing_replay || structure.writingReplay),
       };
     });
 

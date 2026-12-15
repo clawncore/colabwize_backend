@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'crypto';
+import type { Prisma } from '@prisma/client';
 import { sendCompanionPush } from '../services/companionNotifications';
 import express, { Router } from 'express';
 import bcrypt from 'bcrypt';
@@ -158,7 +159,7 @@ router.post('/companion-status', adminOperationRateLimiter, async (req, res, nex
   res.set("Cache-Control", "no-store");
   try {
     const sessionToken = challengeHash(email, pollToken);
-    const result = await prisma.$transaction(async tx => {
+    const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       const challenge = await tx.adminLoginChallenge.findUnique({ where: { sessionToken } });
       if (!challenge || challenge.id !== challengeId) return { status: "UNAVAILABLE" };
       if (challenge.expiresAt <= new Date()) return { status: "EXPIRED" };

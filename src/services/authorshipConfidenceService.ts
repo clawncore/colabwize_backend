@@ -64,9 +64,30 @@ export class AuthorshipConfidenceService {
       }),
     ]);
 
-    const events: ScoreEvent[] = evidence
-      .filter((item) => item.user_id)
-      .map((item) => {
+    type EvidenceItem = {
+      user_id: string | null;
+      evidence_type: string;
+      source: string;
+      strength: string;
+      inserted_chars: number;
+      deleted_chars: number;
+      edit_count: number;
+      ai_assisted: boolean;
+      event_timestamp: Date | null;
+      server_received_at: Date;
+      payload: unknown;
+      batch: { session_id: string | null; source: string } | null;
+      collaborationSession: { server_session_id: string } | null;
+    };
+    type SocketSessionItem = {
+      user_id: string;
+      server_session_id: string;
+      authenticated_at: Date;
+      disconnected_at: Date | null;
+    };
+    const events: ScoreEvent[] = (evidence as EvidenceItem[])
+      .filter((item: EvidenceItem) => item.user_id)
+      .map((item: EvidenceItem) => {
         const payload = item.payload && typeof item.payload === "object" && !Array.isArray(item.payload)
           ? item.payload as Record<string, unknown>
           : null;
@@ -89,7 +110,7 @@ export class AuthorshipConfidenceService {
           payload,
         };
       });
-    const sessions: ScoreSocketSession[] = socketSessions.map((session) => ({
+    const sessions: ScoreSocketSession[] = (socketSessions as SocketSessionItem[]).map((session: SocketSessionItem) => ({
       userId: session.user_id,
       sessionId: session.server_session_id,
       authenticatedAt: session.authenticated_at,

@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Router, type Request } from "express";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../../lib/prisma";
 import { authenticateExpressRequest } from "../../middleware/auth";
@@ -72,7 +73,7 @@ router.get("/callback", async (req, res, next) => {
     const linked = response?.ok ? tokenResponse.safeParse(await response.json().catch(() => null)) : null;
     if (!linked?.success) { res.redirect(303, result.toString()); return; }
 
-    const inserted = await prisma.$transaction(async (tx) => {
+    const inserted = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"orcid:" + session.user_id}, 0))`;
       const consumed = await tx.$executeRaw`
         DELETE FROM orcid_connection_states WHERE state_hash = ${hash(state)} AND browser_hash = ${hash(browser)}
@@ -112,7 +113,7 @@ router.post("/authorize", async (req, res, next) => {
   const state = randomBytes(32).toString("hex");
   const browser = randomBytes(32).toString("hex");
   try {
-    await prisma.$transaction(async (tx) => {
+    await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"orcid:" + id}, 0))`;
       await tx.$executeRaw`DELETE FROM orcid_connection_states WHERE user_id = ${id} OR expires_at <= now()`;
       await tx.$executeRaw`
@@ -133,7 +134,7 @@ router.delete("/", async (req, res, next) => {
   const id = userId(req);
   if (!id) { res.sendStatus(401); return; }
   try {
-    await prisma.$transaction(async (tx) => {
+    await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"orcid:" + id}, 0))`;
       await tx.$executeRaw`DELETE FROM orcid_connection_states WHERE user_id = ${id}`;
       await tx.$executeRaw`DELETE FROM orcid_connections WHERE user_id = ${id}`;

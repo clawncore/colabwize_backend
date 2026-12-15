@@ -54,7 +54,7 @@ async function sendReviewReminders() {
 
         const reviewUrl = `${frontend}/review/${pass.id}`;
         await sendEmail({
-          from: "REVIEW_REMINDER",
+          from: "NOTIFICATIONS",
           to: creator.email,
           subject: `Reminder: Review round ${pass.round.round_number} for "${pass.round.title}" expires soon`,
           text: `Hi ${creator.full_name || "there"},\n\nYour review invitation for "${pass.round.title}" (round ${pass.round.round_number}) is expiring soon.\n\nReview link: ${reviewUrl}\n\nPlease remind your reviewer to open the document before it expires on ${pass.expires_at?.toDateString() || "unknown date"}.`,
@@ -111,7 +111,7 @@ async function sendReviewReminders() {
 
         const editUrl = `${frontend}/dashboard/editor/${encodeURIComponent(pass.round.project_id ?? "")}`;
         await sendEmail({
-          from: "REVIEW_ESCALATION",
+          from: "SUPPORT",
           to: creator.email,
           subject: `Escalation: Review round ${pass.round.round_number} for "${pass.round.title}" has expired`,
           text: `Hi ${creator.full_name || "there"},\n\nYour review invitation for "${pass.round.title}" (round ${pass.round.round_number}) has expired without being opened.\n\nYou can create a new review invitation from the editor at: ${editUrl}`,

@@ -117,19 +117,22 @@ export async function UPLOAD_PDF(req: Request, res: Response) {
     if (R2Storage.enabled()) {
       await R2Storage.put(storagePath, buffer, "application/pdf");
     } else {
-    const { error: uploadError } = await client.storage
-      .from("uploads")
-      .upload(storagePath, buffer, {
-        contentType: "application/pdf",
-        upsert: true,
-      });
+      if (!client) {
+        throw new Error("Database admin client not configured");
+      }
+      const { error: uploadError } = await client.storage
+        .from("uploads")
+        .upload(storagePath, buffer, {
+          contentType: "application/pdf",
+          upsert: true,
+        });
 
-    if (uploadError) {
-      console.error("Storage upload error:", uploadError);
-      // Determine if it's a "Bucket not found" error and try to create it?
-      // For now just throw
-      throw new Error(`Failed to upload to storage: ${uploadError.message}`);
-    }
+      if (uploadError) {
+        console.error("Storage upload error:", uploadError);
+        // Determine if it's a "Bucket not found" error and try to create it?
+        // For now just throw
+        throw new Error(`Failed to upload to storage: ${uploadError.message}`);
+      }
     }
 
     console.log("6. Inserting PDF metadata using Prisma...");

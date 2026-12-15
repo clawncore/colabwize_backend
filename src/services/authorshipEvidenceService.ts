@@ -169,7 +169,7 @@ export class AuthorshipEvidenceService {
       select: { id: true },
     });
     if (previousBatches.length > 0) {
-      const batchIds = previousBatches.map((batch) => batch.id);
+      const batchIds = previousBatches.map((batch: { id: string }) => batch.id);
       await prisma.authorshipEvidence.deleteMany({
         where: { batch_id: { in: batchIds } },
       });
@@ -417,7 +417,7 @@ export class AuthorshipEvidenceService {
       },
     });
 
-    const lastEvidenceAt = new Map(contributions.map(row => [row.user_id, row.user_last_evidence_at]));
+    const lastEvidenceAt = new Map(contributions.map((row: { user_id: string; user_last_evidence_at: Date }) => [row.user_id, row.user_last_evidence_at]));
     const sessionCounts = sessions.reduce((counts: Record<string, number>, item: any) => {
       counts[item.user_id] = (counts[item.user_id] ?? 0) + 1;
       return counts;

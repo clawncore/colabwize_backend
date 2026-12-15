@@ -8,6 +8,7 @@ import { ReviewError, ReviewService, readReviewToken } from "../../services/revi
 import { ExportService } from "../../services/exportService";
 import { PandocExportService } from "../../services/pandocExportService";
 import { getSupabaseAdminClient } from "../../lib/supabase/client";
+import { prisma } from "../../lib/prisma.js";
 import { R2Storage } from "../../services/r2Storage";
 
 const router = Router();
@@ -476,10 +477,10 @@ router.post("/session/replies", async (req, res) => {
 router.post("/projects/:projectId/export", authenticateExpressRequest, reviewWriteLimiter, async (req: Request, res: Response) => {
   try {
     if (!isUuid(req.params.projectId)) throw new ReviewError(400, "Choose a document first.");
-    const userId = userId(req);
+    const uid = userId(req);
 
-    const project = await (await import("../../lib/prisma")).prisma.project.findFirst({
-      where: { id: req.params.projectId, user_id: userId },
+    const project = await prisma.project.findFirst({
+      where: { id: req.params.projectId, user_id: uid },
     });
     if (!project) throw new ReviewError(404, "Project not found.");
 
@@ -520,8 +521,9 @@ router.post("/projects/:projectId/export", authenticateExpressRequest, reviewWri
       signedUrl = signed.signedUrl;
     }
 
-    void auditLog(req.params.projectId, "export", userId, undefined, undefined, undefined, {
+    logger.info("Review project exported", {
       projectId: req.params.projectId,
+      userId: uid,
       fileSize: result.fileSize,
       format: "pdf",
     });

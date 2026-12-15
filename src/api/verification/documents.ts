@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import { Router, type Request, type Response, type NextFunction } from "express";
+import type { Prisma } from "@prisma/client";
 import multer from "multer";
 import { z } from "zod";
 import { prisma } from "../../lib/prisma";
@@ -100,7 +101,7 @@ documentVerificationRouter.post("/", (req, res, next) => {
   }
 
   try {
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"academic:document:" + userId}, 0))`;
       const [quota] = await tx.$queryRaw<{ count: bigint; pending: boolean }[]>`
         SELECT count(*) AS count,
@@ -169,7 +170,7 @@ adminDocumentVerificationRouter.post("/:id/decide", async (req: ReviewRequest, r
   const adminId = req.adminUser.userId;
   const status = input.data.decision === "APPROVE" ? "VERIFIED" : "REJECTED";
   try {
-    const updated = await prisma.$transaction(async (tx) => {
+    const updated = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       const [review] = await tx.$queryRaw<{ user_id: string }[]>`
         SELECT user_id FROM academic_document_reviews
         WHERE id = ${id.data}::uuid AND status = 'PENDING_REVIEW' AND review_deadline > now() FOR UPDATE

@@ -52,7 +52,13 @@ router.get("/", async (_req, res) => {
           pending_verifications: pendingVerifications,
           unread_emails: unreadEmails,
         },
-        recent_events: recentEvents.map((e) => ({
+        recent_events: recentEvents.map((e: {
+          id: string;
+          eventType: string;
+          severity: string;
+          title: string;
+          createdAt: Date;
+        }) => ({
           id: e.id,
           type: e.eventType,
           severity: e.severity,
