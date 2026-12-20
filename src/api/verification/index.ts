@@ -5,7 +5,8 @@ import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../../lib/prisma";
 import { authenticateExpressRequest } from "../../middleware/auth";
-import { sendEmail } from "../../services/email/baseMailer";
+import { sendAcademicEmailOTP } from "../../services/email/authEmails";
+import { getAccountVerification } from "../../services/accountVerification";
 
 const router = Router();
 const resolver = new Resolver({ timeout: 2000, tries: 2 });
@@ -25,6 +26,10 @@ function digest(secret: string, ...values: string[]) {
   return createHmac("sha256", secret).update(JSON.stringify(values)).digest("hex");
 }
 
+const devMode =
+  process.env.NODE_ENV !== "production" &&
+  process.env.ACADEMIC_VERIFICATION_DEV_MODE === "1";
+
 async function institutionFor(email: string) {
   const domain = email.slice(email.lastIndexOf("@") + 1);
   const labels = domain.split(".");
@@ -33,6 +38,11 @@ async function institutionFor(email: string) {
     SELECT institution_name, country_code FROM academic_domains
     WHERE domain = ANY(${candidates}::text[]) ORDER BY length(domain) DESC LIMIT 1
   `;
+  if (institution) return institution;
+  // Local testing: accept any mailbox when DEV_MODE is on
+  if (devMode) {
+    return { institution_name: "Development University", country_code: "IN" };
+  }
   return institution;
 }
 
@@ -59,30 +69,7 @@ router.get("/account-status", async (req, res, next) => {
   const id = userId(req);
   if (!id) { res.sendStatus(401); return; }
   try {
-    const [data] = await prisma.$queryRaw<{
-      status: "VERIFIED" | "PENDING" | "EXPIRED" | "UNVERIFIED";
-      method: "ENROLLMENT" | "ACADEMIC_EMAIL" | "ORCID" | null;
-    }[]>`
-      WITH evidence AS (
-        SELECT
-          EXISTS (SELECT 1 FROM academic_document_reviews WHERE user_id = ${id}
-            AND status = 'VERIFIED' AND enrollment_expires_at > now()) AS enrollment,
-          EXISTS (SELECT 1 FROM academic_email_verifications WHERE user_id = ${id} AND expires_at > now()) AS academic_email,
-          EXISTS (SELECT 1 FROM orcid_connections c JOIN user_surveys survey ON survey.user_id = c.user_id
-            WHERE c.user_id = ${id} AND c.environment = 'member'
-              AND survey.role IN ('Supervisor', 'Professor/Faculty')) AS orcid,
-          EXISTS (SELECT 1 FROM academic_document_reviews WHERE user_id = ${id}
-            AND status = 'PENDING_REVIEW' AND review_deadline > now()) AS pending,
-          (EXISTS (SELECT 1 FROM academic_email_verifications WHERE user_id = ${id} AND expires_at <= now())
-            OR EXISTS (SELECT 1 FROM academic_document_reviews WHERE user_id = ${id} AND
-              ((status = 'VERIFIED' AND enrollment_expires_at <= now())
-                OR (status = 'PENDING_REVIEW' AND review_deadline <= now()) OR status = 'EXPIRED'))) AS expired
-      )
-      SELECT CASE WHEN enrollment OR academic_email OR orcid THEN 'VERIFIED'
-        WHEN pending THEN 'PENDING' WHEN expired THEN 'EXPIRED' ELSE 'UNVERIFIED' END AS status,
-        CASE WHEN enrollment THEN 'ENROLLMENT' WHEN academic_email THEN 'ACADEMIC_EMAIL' WHEN orcid THEN 'ORCID' END AS method
-      FROM evidence
-    `;
+    const data = await getAccountVerification(id);
     res.json({ success: true, data });
   } catch (error) { next(error); }
 });
@@ -105,9 +92,11 @@ router.post("/email/initiate", async (req, res, next) => {
     const institution = await institutionFor(email);
     if (!institution) { res.status(422).json({ message: "This email domain is outside the academic registry." }); return; }
     const domain = email.slice(email.lastIndexOf("@") + 1);
-    const mx = await resolver.resolveMx(domain).catch(() => []);
-    if (!mx.some(({ exchange }) => exchange && exchange !== ".")) {
-      res.status(422).json({ message: "Could not verify mail service for this domain." }); return;
+    if (!devMode) {
+      const mx = await resolver.resolveMx(domain).catch(() => []);
+      if (!mx.some(({ exchange }) => exchange && exchange !== ".")) {
+        res.status(422).json({ message: "Could not verify mail service for this domain." }); return;
+      }
     }
 
     const issued = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
@@ -119,7 +108,9 @@ router.post("/email/initiate", async (req, res, next) => {
         FROM academic_email_challenges
         WHERE created_at > now() - interval '1 hour' AND (user_id = ${id} OR email_key = ${emailKey})
       `;
-      if (quota.user_count >= 3n || quota.email_count >= 3n) return false;
+      // Prod: 3/hour. Local DEV_MODE: higher so student-verify testing isn't blocked.
+      const maxPerHour = BigInt(devMode ? 30 : 3);
+      if (quota.user_count >= maxPerHour || quota.email_count >= maxPerHour) return false;
       await tx.$executeRaw`UPDATE academic_email_challenges SET consumed_at = now() WHERE user_id = ${id} AND consumed_at IS NULL`;
       await tx.$executeRaw`
         INSERT INTO academic_email_challenges (id, user_id, email_key, otp_digest, expires_at)
@@ -129,16 +120,41 @@ router.post("/email/initiate", async (req, res, next) => {
     });
     if (!issued) { res.status(429).json({ message: "Too many codes requested. Try again later." }); return; }
 
-    const sent = await sendEmail({
-      from: "NOTIFICATIONS", to: email, subject: "Verify your ColabWize institutional email",
-      html: `<p>Your ColabWize verification code: ${code}</p><p>This code expires in 10 minutes.</p>`,
-      text: `Your ColabWize verification code: ${code}. This code expires in 10 minutes.`,
-    });
-    if (!sent.success) {
-      await prisma.$executeRaw`UPDATE academic_email_challenges SET consumed_at = now() WHERE id = ${challengeId}::uuid`;
-      res.status(503).json({ message: "Could not send the verification code." }); return;
+    if (devMode) {
+      console.log(`[academic-verify DEV] OTP for ${email}: ${code}`);
     }
-    res.json({ success: true, data: { ...institution, otp_sent: true } });
+    const mailed = await sendAcademicEmailOTP(
+      email,
+      code,
+      institution.institution_name,
+    );
+    if (!mailed) {
+      if (devMode) {
+        // Still allow testing when mailer isn't configured — code is in server logs + response
+        res.json({
+          success: true,
+          data: {
+            ...institution,
+            otp_sent: false,
+            dev_otp_logged: true,
+            dev_otp: code,
+          },
+        });
+        return;
+      }
+      await prisma.$executeRaw`UPDATE academic_email_challenges SET consumed_at = now() WHERE id = ${challengeId}::uuid`;
+      res.status(503).json({ message: "Could not send the verification code." });
+      return;
+    }
+    res.json({
+      success: true,
+      data: {
+        ...institution,
+        otp_sent: true,
+        // Local testing only — school inboxes often delay/block transactional mail
+        ...(devMode ? { dev_otp: code } : {}),
+      },
+    });
   } catch (error) { next(error); }
 });
 

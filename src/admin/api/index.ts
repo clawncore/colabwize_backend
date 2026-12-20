@@ -1207,7 +1207,12 @@ router.get("/users", async (req, res) => {
     const dateTo = req.query.dateTo as string | undefined;
     const search = req.query.search as string | undefined;
 
-    const ADMIN_WHITELIST = ["simbisai@colabwize.com", "craig@colabwize.com", "craign@colabwize.com"];
+    const ADMIN_WHITELIST = [
+      "simbisai@colabwize.com",
+      "craig@colabwize.com",
+      "craign@colabwize.com",
+      "deleted-user@colabwize.invalid",
+    ];
 
     const where: any = {
       AND: [
@@ -1269,6 +1274,7 @@ router.get("/users", async (req, res) => {
         online_status: true,
         email_verified: true,
         updated_at: true,
+        deletion_scheduled_for: true,
         subscription: {
           select: { plan: true, status: true }
         }
@@ -1278,7 +1284,16 @@ router.get("/users", async (req, res) => {
 
     const total = await prisma.user.count({ where });
 
-    res.json({ users: usersList, total });
+    const locks: Array<{ userId: string; reason: string }> = await prisma.accountLock.findMany({
+      where: { userId: { in: usersList.map((user: { id: string }) => user.id) }, unlockedAt: null },
+      select: { userId: true, reason: true },
+    });
+    const lockByUser = new Map(locks.map((lock) => [lock.userId, lock.reason]));
+
+    res.json({
+      users: usersList.map((user: { id: string }) => ({ ...user, lock_reason: lockByUser.get(user.id) ?? null })),
+      total,
+    });
   } catch (error: any) {
     console.error("ADMIN USER FETCH ERROR:", error);
     logger.error("Admin User Fetch Error:", error);

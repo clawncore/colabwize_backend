@@ -8,6 +8,12 @@ import { SubscriptionService } from "./subscriptionService";
 import { AcademicSearchService } from "./academicSearchService";
 import { SearchService } from "./searchService";
 import { z } from "zod";
+import {
+  PDF_ANNOTATION_LIMIT,
+  PDF_EXCERPT_CHARS,
+  pdfReaderContext,
+  type PdfViewerState,
+} from "./pdfReaderContext";
 
 interface ChatContext {
   documentContent: string;
@@ -20,6 +26,8 @@ interface ChatContext {
   projectSources?: any[]; // Added for library context
   pdfAnnotations?: any[]; // For PDF Annotator context
   isPdfAnnotator?: boolean;
+  /** What the PDF reader is showing when the user asks. */
+  pdfViewer?: PdfViewerState;
   // Document Context Loader Fields
   documentType?: string;
   academicLevel?: string;
@@ -270,6 +278,8 @@ Claim Type: ${input.claimType}
     if (filters?.fileId) where.file_id = filters.fileId;
     if (filters?.externalPaperId)
       where.external_paper_id = filters.externalPaperId;
+    // PDF chats create a session before the first answer; one that never got an answer is not a conversation.
+    if (filters?.fileId) where.messages = { some: {} };
 
     return prisma.chatSession.findMany({
       where,
@@ -328,6 +338,42 @@ Claim Type: ${input.claimType}
   /**
    * Get chat history for a session
    */
+  /**
+   * Save one question and its answer to a session the user owns, so the conversation is
+   * there when they come back. The first question becomes the session title.
+   * Never throws: a failed save must not lose the answer.
+   */
+  static async appendExchange(
+    sessionId: string,
+    userId: string,
+    userContent: string,
+    assistantContent: string,
+  ): Promise<void> {
+    try {
+      const session = await prisma.chatSession.findFirst({
+        where: { id: sessionId, user_id: userId },
+        select: { id: true, title: true, project_id: true, _count: { select: { messages: true } } },
+      });
+      if (!session) return;
+      const untitled = !session.title || session.title === "New Research Chat" || session.title === "New Chat";
+      const title = userContent.replace(/\s+/g, " ").trim().slice(0, 80);
+      await prisma.$transaction([
+        prisma.chatMessage.createMany({
+          data: [
+            { session_id: session.id, project_id: session.project_id, role: "user", content: userContent.slice(0, 8000) },
+            { session_id: session.id, project_id: session.project_id, role: "assistant", content: assistantContent.slice(0, 16000) },
+          ],
+        }),
+        prisma.chatSession.update({
+          where: { id: session.id },
+          data: untitled && session._count.messages === 0 && title ? { title, updated_at: new Date() } : { updated_at: new Date() },
+        }),
+      ]);
+    } catch (error: any) {
+      logger.error("Failed to save chat exchange", { sessionId, error: error.message });
+    }
+  }
+
   static async getSessionHistory(sessionId: string, userId: string) {
     // Verify ownership
     const session = await prisma.chatSession.findUnique({
@@ -552,21 +598,8 @@ ${JSON.stringify(context.citationSuggestions, null, 2)}
 `;
       }
 
-      // Add PDF Annotations context
-      if (context.isPdfAnnotator && context.pdfAnnotations && context.pdfAnnotations.length > 0) {
-        const annotationsSummary = context.pdfAnnotations
-          .map((ann: any) => `- [${ann.type.toUpperCase()}] on Page ${ann.coordinates?.page}: "${ann.content || "No content"}"`)
-          .join("\n");
-        
-        contextMessage += `
-[PDF ANNOTATOR CONTEXT]
-The user is viewing a PDF document and has made the following annotations. You should be aware of these when providing insights:
-${annotationsSummary}
-
-Full annotation data for context:
-${JSON.stringify(context.pdfAnnotations.slice(0, 15), null, 2)}
-[END PDF ANNOTATOR CONTEXT]
-`;
+      if (context.isPdfAnnotator) {
+        contextMessage += pdfReaderContext(context);
       }
 
       const coreMessages = messages.map((m: any) => ({
@@ -903,8 +936,11 @@ function boundAiChatPayload(messages: any[], context: ChatContext) {
       ...context,
       documentContent: plainExcerpt(
         context?.documentContent,
-        MANUSCRIPT_EXCERPT_CHARS,
+        context?.isPdfAnnotator ? PDF_EXCERPT_CHARS : MANUSCRIPT_EXCERPT_CHARS,
       ),
+      pdfAnnotations: Array.isArray(context?.pdfAnnotations)
+        ? context.pdfAnnotations.slice(0, PDF_ANNOTATION_LIMIT)
+        : undefined,
       selectedText: (context?.selectedText || "").slice(0, SELECTED_PASSAGE_CHARS),
       projectSources: sources,
     },

@@ -25,6 +25,8 @@ export interface SecurityLogFilters {
   to_date?: Date;
   limit?: number;
   offset?: number;
+  /** Oldest record the account is allowed to see (its retention window). */
+  since?: Date;
 }
 
 export class SecurityLogService {
@@ -83,6 +85,7 @@ export class SecurityLogService {
         to_date,
         limit = 50,
         offset = 0,
+        since,
       } = filters;
 
       const where: any = { user_id: userId };
@@ -93,9 +96,12 @@ export class SecurityLogService {
       if (status) {
         where.status = status;
       }
-      if (from_date || to_date) {
+      if (from_date || to_date || since) {
         where.created_at = {};
-        if (from_date) where.created_at.gte = from_date;
+        const earliest = [from_date, since].filter((d): d is Date => Boolean(d));
+        if (earliest.length) {
+          where.created_at.gte = new Date(Math.max(...earliest.map((d) => d.getTime())));
+        }
         if (to_date) where.created_at.lte = to_date;
       }
 
@@ -131,39 +137,41 @@ export class SecurityLogService {
     }
   }
 
-  static async getSecurityLogStats(userId: string) {
+  static async getSecurityLogStats(userId: string, since?: Date) {
     try {
-      const totalLogs = await prisma.securityLog.count({ where: { user_id: userId } });
+      const windowed = since ? { created_at: { gte: since } } : {};
+      const totalLogs = await prisma.securityLog.count({ where: { user_id: userId, ...windowed } });
 
       const failedLogins = await prisma.securityLog.count({
-        where: { user_id: userId, event_type: "login", status: "failed" },
+        where: { user_id: userId, ...windowed, event_type: "login", status: "failed" },
       });
 
       const successfulLogins = await prisma.securityLog.count({
-        where: { user_id: userId, event_type: "login", status: "success" },
+        where: { user_id: userId, ...windowed, event_type: "login", status: "success" },
       });
 
       const passwordChanges = await prisma.securityLog.count({
-        where: { user_id: userId, event_type: "password_change" },
+        where: { user_id: userId, ...windowed, event_type: "password_change" },
       });
 
       const emailChanges = await prisma.securityLog.count({
-        where: { user_id: userId, event_type: "email_change" },
+        where: { user_id: userId, ...windowed, event_type: "email_change" },
       });
 
       const twoFactorChanges = await prisma.securityLog.count({
         where: {
           user_id: userId,
+          ...windowed,
           event_type: { in: ["2fa_enable", "2fa_disable"] },
         },
       });
 
       const sessionsTerminated = await prisma.securityLog.count({
-        where: { user_id: userId, event_type: "session_terminated" },
+        where: { user_id: userId, ...windowed, event_type: "session_terminated" },
       });
 
       const recentActivity = await prisma.securityLog.findMany({
-        where: { user_id: userId },
+        where: { user_id: userId, ...windowed },
         orderBy: { created_at: "desc" },
         take: 10,
       });

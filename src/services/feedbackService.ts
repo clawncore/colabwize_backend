@@ -1,8 +1,14 @@
 import { prisma } from "../lib/prisma";
 import logger from "../monitoring/logger";
-import { EmailService } from "./emailService";
-// Using native fetch (Node 18+)
 import SecretsService from "./secrets-service";
+import {
+  addInternalNote,
+  addTeamReply,
+  changeFeedbackStatus,
+  isFeedbackStatus,
+  notifyFeedbackTeam,
+  recordUserReply,
+} from "./feedbackWorkflow";
 
 class FeedbackAccessError extends Error {}
 
@@ -24,6 +30,13 @@ interface UserFeedback {
   created_at: Date;
   updated_at: Date;
   resolved_at: Date | null;
+  // Loop tracking, set by the server only
+  assigned_to?: string | null;
+  awaiting_team?: boolean;
+  first_response_at?: Date | null;
+  last_team_activity_at?: Date | null;
+  last_user_reply_at?: Date | null;
+  user_seen_at?: Date | null;
 }
 
 interface FeedbackComment {
@@ -32,6 +45,7 @@ interface FeedbackComment {
   user_id: string | null;
   content: string;
   is_internal: boolean;
+  author_role?: string;
   created_at: Date;
   updated_at: Date;
 }
@@ -118,8 +132,9 @@ export class FeedbackService {
 
       // Notify administrators
       await this.notifyFeedbackTeam(
-        "New User Feedback",
-        `A new ${feedback.type} has been submitted: "${feedback.title}"`
+        `New ${feedback.type}: ${feedback.title}`,
+        `${feedback.description}\n\nPriority: ${feedback.priority}${feedback.user_plan ? ` · Plan: ${feedback.user_plan}` : ""}${feedback.attachment_urls?.length ? ` · ${feedback.attachment_urls.length} screenshot(s)` : ""}`,
+        feedback.id
       );
 
       return feedback;
@@ -218,7 +233,7 @@ export class FeedbackService {
     }
   }
 
-  // Update feedback status
+  // Update feedback status (team only). Records an event and notifies the author.
   static async updateFeedbackStatus(
     userId: string,
     feedbackId: string,
@@ -226,73 +241,32 @@ export class FeedbackService {
     adminNotes?: string
   ): Promise<UserFeedback> {
     try {
-      // Check if user is admin
       const isAdmin = await this.isUserAdmin(userId);
       if (!isAdmin) {
         throw new FeedbackAccessError("Only administrators can update feedback status");
       }
-
-      const updateData: any = {
-        status,
-        admin_notes: adminNotes || undefined,
-      };
-
-      // If status is resolved or closed, set resolved_at
-      if (status === "resolved" || status === "closed") {
-        updateData.resolved_at = new Date();
+      if (!isFeedbackStatus(status)) {
+        throw new FeedbackAccessError("Invalid feedback status");
       }
 
-      const feedback = await prisma.userFeedback.update({
-        where: {
-          id: feedbackId,
-        },
-        data: updateData,
+      const actor = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { email: true },
       });
 
-      // Log the action
-      await this.logFeedbackAction(
-        userId,
-        `feedback_${status}`,
+      const feedback = await changeFeedbackStatus({
         feedbackId,
-        "UserFeedback",
-        {
-          status,
-          adminNotes,
-        }
-      );
+        status,
+        actor: "team",
+        actorEmail: actor?.email,
+        note: adminNotes,
+      });
+      if (!feedback) throw new FeedbackAccessError("Feedback not found");
 
-      // Notify the user if they provided an email
-      if (feedback.user_id) {
-        const user = await prisma.user.findUnique({
-          where: {
-            id: feedback.user_id,
-          },
-        });
-
-        if (user) {
-          let subject, message;
-          if (status === "resolved") {
-            subject = "Your Feedback Has Been Resolved";
-            message = `Thank you for your feedback titled "${feedback.title}". We've addressed the issue and it has been resolved.`;
-          } else if (status === "in_progress") {
-            subject = "We're Working on Your Feedback";
-            message = `We're currently working on your feedback titled "${feedback.title}". We'll update you when it's resolved.`;
-          } else if (status === "closed") {
-            subject = "Your Feedback Has Been Closed";
-            message = `Your feedback titled "${feedback.title}" has been closed. If you have any further questions, please let us know.`;
-          }
-
-          if (subject && message) {
-            await EmailService.sendNotificationEmail(
-              user.email,
-              user.full_name || "User",
-              subject,
-              message,
-              "feedback"
-            );
-          }
-        }
-      }
+      await this.logFeedbackAction(userId, `feedback_${status}`, feedbackId, "UserFeedback", {
+        status,
+        adminNotes,
+      });
 
       return feedback;
     } catch (error) {
@@ -301,7 +275,6 @@ export class FeedbackService {
       throw new Error("Failed to update feedback status");
     }
   }
-
   // Add a comment to feedback
   static async addFeedbackComment(
     userId: string,
@@ -327,14 +300,29 @@ export class FeedbackService {
         throw new FeedbackAccessError("Unauthorized to comment on this feedback");
       }
 
-      const comment = await prisma.feedbackComment.create({
-        data: {
-          feedback_id: feedbackId,
-          user_id: userId || undefined,
-          content: commentData.content,
-          is_internal: commentData.is_internal && isAdmin, // Only admins can create internal comments
-        },
-      });
+      let comment: FeedbackComment | null;
+      if (isAdmin) {
+        const actor = await prisma.user.findUnique({
+          where: { id: userId },
+          select: { email: true },
+        });
+        const adminEmail = actor?.email ?? "team";
+        comment = commentData.is_internal
+          ? await addInternalNote(feedbackId, commentData.content, adminEmail)
+          : await addTeamReply({ feedbackId, content: commentData.content, adminEmail });
+      } else {
+        comment = await prisma.feedbackComment.create({
+          data: {
+            feedback_id: feedbackId,
+            user_id: userId,
+            content: commentData.content,
+            is_internal: false,
+            author_role: "user",
+          },
+        });
+        await recordUserReply(feedbackId, commentData.content);
+      }
+      if (!comment) throw new FeedbackAccessError("Feedback not found");
 
       // Log the action
       await this.logFeedbackAction(
@@ -435,77 +423,14 @@ export class FeedbackService {
     }
   }
 
-  // Notify feedback team via Discord webhook
+  // Notify the feedback team (Discord when configured on the server, email otherwise)
   static async notifyFeedbackTeam(
     subject: string,
-    message: string
+    message: string,
+    feedbackId?: string
   ): Promise<void> {
-    try {
-      // Discord webhook URL for feedback team notifications
-      const webhookUrl =
-        "https://discord.com/api/webhooks/1445349012785074317/tVR9cz3trTXBLU3aThYV1gMcZJ8v0gLX65192h0x0986EaqzZzDpVs4R2AvT9Tt3mtUm";
-
-      // Create embed for Discord message
-      const embed = {
-        title: "📢 Feedback Team Notification",
-        description: subject,
-        color: 3447003, // Blue color
-        fields: [
-          {
-            name: "📝 Message",
-            value:
-              message.length > 1024
-                ? message.substring(0, 1021) + "..."
-                : message,
-            inline: false,
-          },
-        ],
-        timestamp: new Date().toISOString(),
-        footer: {
-          text: "ColabWize Feedback System",
-        },
-      };
-
-      // Send POST request to Discord webhook
-      const response = await fetch(webhookUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          content: "<@&feedback-team> New feedback notification!",
-          embeds: [embed],
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error(
-          `Discord webhook request failed with status ${response.status}`
-        );
-      }
-
-      logger.info("Feedback team notified via Discord webhook", {
-        subject,
-        message,
-      });
-    } catch (error) {
-      logger.error("Error notifying feedback team via Discord webhook:", error);
-      // Fallback to email notification if Discord fails
-      try {
-        const feedbackEmail = await SecretsService.getFeedbackEmail();
-        await EmailService.sendNotificationEmail(
-          feedbackEmail,
-          "Feedback Team",
-          subject,
-          message,
-          "feedback"
-        );
-      } catch (emailError) {
-        logger.error("Error sending fallback email notification:", emailError);
-      }
-    }
+    await notifyFeedbackTeam(subject, message, feedbackId);
   }
-
   // Get feedback statistics
   static async getFeedbackStats(userId: string): Promise<any> {
     try {

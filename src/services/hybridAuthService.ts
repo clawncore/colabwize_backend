@@ -1,3 +1,5 @@
+import { DELETED_EMAIL_MESSAGE, isEmailDeleted } from "./deletedEmailRegistry";
+import { isAccountLocked } from "./accountDeletion";
 import { prisma } from "../lib/prisma";
 import { getSupabaseAdminClient } from "../lib/supabase/client";
 import { EmailService } from "./emailService";
@@ -75,6 +77,10 @@ export class HybridAuthService {
           message: "User found via email",
           user: emailUser,
         };
+      }
+
+      if (await isEmailDeleted(data.email)) {
+        return { success: false, message: DELETED_EMAIL_MESSAGE };
       }
 
       // Generate referral code
@@ -212,6 +218,13 @@ export class HybridAuthService {
           };
         }
 
+        if (await isEmailDeleted(email)) {
+          // Remove the auth identity the provider just created so no session survives.
+          await supabaseAdmin.auth.admin.deleteUser(supabaseUser.id).catch(() => undefined);
+          logger.warn("Blocked sign-in for a deleted account email", { userId: supabaseUser.id });
+          return { success: false, error: DELETED_EMAIL_MESSAGE };
+        }
+
         // Determine if this is a truly new user or a returning user being synced for the first time
         // If the user was created more than 5 minutes ago, they're a returning user
         const userCreatedAt = new Date(supabaseUser.created_at);
@@ -248,6 +261,21 @@ export class HybridAuthService {
 
         return { success: true, user: newUser };
       } else {
+        if (dbUser.deletion_scheduled_for) {
+          const date = new Date(dbUser.deletion_scheduled_for).toLocaleDateString("en-GB", {
+            day: "numeric",
+            month: "long",
+            year: "numeric",
+          });
+          return {
+            success: false,
+            error: `This account is scheduled for deletion on ${date}. Use the restore link we emailed you to keep it.`,
+          };
+        }
+        if (await isAccountLocked(dbUser.id)) {
+          return { success: false, error: "This account is locked. Contact support for help." };
+        }
+
         // Optional: Update email verification status if changed
         if (supabaseUser.email_confirmed_at && !dbUser.email_verified) {
           await prisma.user.update({
@@ -791,7 +819,11 @@ export class HybridAuthService {
   static async checkEmail(email: string): Promise<{
     exists: boolean;
     confirmed: boolean;
+    deleted?: boolean;
   }> {
+    if (await isEmailDeleted(email)) {
+      return { exists: false, confirmed: false, deleted: true };
+    }
     const user = await prisma.user.findUnique({
       where: { email },
     });
@@ -830,6 +862,10 @@ export class HybridAuthService {
     needsVerification?: boolean;
   }> {
     try {
+      if (await isEmailDeleted(email)) {
+        return { success: false, message: DELETED_EMAIL_MESSAGE };
+      }
+
       // 1. Check if user exists in our database
       const existingUser = await prisma.user.findUnique({
         where: { email },

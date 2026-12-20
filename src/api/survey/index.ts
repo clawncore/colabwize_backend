@@ -14,7 +14,11 @@ router.post("/submit", authenticateHybridRequest, async (req, res) => {
     const { 
       role, 
       institution, 
-      fieldOfStudy, 
+      fieldOfStudy,
+      researchAreas,
+      hasPublished,
+      lastPublishedOn,
+      willingToPublish,
       primaryUseCase,
       heardAboutPlatform,
       userGoal,
@@ -39,6 +43,10 @@ router.post("/submit", authenticateHybridRequest, async (req, res) => {
       role,
       institution,
       fieldOfStudy,
+      researchAreas: Array.isArray(researchAreas) ? researchAreas : [],
+      hasPublished: typeof hasPublished === "boolean" ? hasPublished : undefined,
+      lastPublishedOn: typeof lastPublishedOn === "string" ? lastPublishedOn : undefined,
+      willingToPublish: typeof willingToPublish === "boolean" ? willingToPublish : undefined,
       primaryUseCase,
       heardAboutPlatform,
       userGoal,
@@ -55,6 +63,34 @@ router.post("/submit", authenticateHybridRequest, async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to submit survey. Please try again.",
+    });
+  }
+});
+
+/**
+ * POST /api/survey/preferences
+ * Silent save of institution / field (for fees & personalization later)
+ */
+router.post("/preferences", authenticateHybridRequest, async (req, res) => {
+  try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: "Not authenticated" });
+    }
+
+    const { institution, fieldOfStudy, role } = req.body || {};
+    const result = await SurveyService.upsertPreferences(user.id, {
+      institution,
+      fieldOfStudy,
+      role,
+    });
+
+    return res.status(result.success ? 200 : 400).json(result);
+  } catch (error) {
+    console.error("Survey preferences error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to save preferences.",
     });
   }
 });

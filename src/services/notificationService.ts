@@ -91,7 +91,9 @@ export type NotificationType =
   // Task specific notification types
   | "task_overdue"
   | "task_due_soon"
-  | "task_assigned";
+  | "task_assigned"
+  // Feedback loop
+  | "feedback_update";
 
 // Define notification data structure
 export interface NotificationData {
@@ -205,6 +207,7 @@ const notificationTypeToSubscriptionFeature: Record<
   // Other notifications - available to all workspace members (core workspace feature)
   collaborator_request: null,
   task_assigned: null,
+  feedback_update: null,
   task_overdue: null,
   task_due_soon: null,
 };

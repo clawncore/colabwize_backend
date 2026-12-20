@@ -8,6 +8,7 @@ import { authenticateExpressRequest } from "../../../middleware/auth";
 import multer from "multer";
 import prisma from "../../../lib/prisma";
 import { checkWorkspaceRole } from "../../../middleware/role";
+import { z } from "zod";
 
 const upload = multer();
 
@@ -485,7 +486,7 @@ router.delete(
 );
 
 // GET /api/workspaces/tasks/attachments/:id/stream - Stream attachment content
-router.get("/attachments/:id/stream", async (req: any, res) => {
+router.get("/attachments/:id/stream", checkWorkspaceRole("viewer"), async (req: any, res) => {
   try {
     const attachmentId = req.params.id;
     const userId = req.user?.id;
@@ -538,7 +539,7 @@ router.get("/attachments/:id/stream", async (req: any, res) => {
 });
 
 // GET /api/workspaces/tasks/attachments/:id/download - Download attachment
-router.get("/attachments/:id/download", async (req: any, res) => {
+router.get("/attachments/:id/download", checkWorkspaceRole("viewer"), async (req: any, res) => {
   try {
     const attachmentId = req.params.id;
     const userId = req.user?.id;
@@ -568,7 +569,7 @@ router.get("/attachments/:id/download", async (req: any, res) => {
 });
 
 // GET /api/workspaces/tasks/attachments/:id/annotations - Get saved annotations
-router.get("/attachments/:id/annotations", async (req: any, res) => {
+router.get("/attachments/:id/annotations", checkWorkspaceRole("viewer"), async (req: any, res) => {
   try {
     const attachmentId = req.params.id;
     const attachment =
@@ -582,14 +583,30 @@ router.get("/attachments/:id/annotations", async (req: any, res) => {
 });
 
 // PUT /api/workspaces/tasks/attachments/:id/annotations - Save annotations
-router.put("/attachments/:id/annotations", async (req: any, res) => {
+const attachmentAnnotationsSchema = z.object({
+  annotations: z
+    .array(
+      z
+        .object({
+          id: z.string().max(100).optional(),
+          type: z.string().max(30),
+          coordinates: z.object({ page: z.number().int().min(1) }).passthrough(),
+          content: z.string().max(20000).optional(),
+          comment: z.string().max(5000).optional(),
+        })
+        .passthrough(),
+    )
+    .max(2000),
+});
+
+router.put("/attachments/:id/annotations", checkWorkspaceRole("viewer"), async (req: any, res) => {
   try {
     const attachmentId = req.params.id;
-    const { annotations } = req.body;
-    if (!Array.isArray(annotations)) {
-      return res.status(400).json({ error: "annotations must be an array" });
+    const parsed = attachmentAnnotationsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid annotations" });
     }
-    const { prisma } = require("../../../lib/prisma");
+    const { annotations } = parsed.data;
     const updated = await prisma.taskAttachment.update({
       where: { id: attachmentId },
       data: { annotations },

@@ -333,7 +333,11 @@ router.get("/writing-activity", async (req: Request, res: Response) => {
       });
     }
 
-    const activity = await AnalyticsService.getWritingActivity(userId);
+    const requestedWeeks = Number.parseInt(String(req.query.weeks ?? ""), 10);
+    const activity = await AnalyticsService.getWritingActivity(
+      userId,
+      Number.isFinite(requestedWeeks) ? requestedWeeks : undefined,
+    );
 
     return res.status(200).json({
       success: true,

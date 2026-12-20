@@ -6,6 +6,12 @@ import { z } from "zod";
 import { prisma } from "../../lib/prisma";
 import { authenticateExpressRequest } from "../../middleware/auth";
 import { isPlatformAdmin, type AdminRole, type AdminUser } from "../../admin/middleware/platformAdmin";
+import {
+  sendResearcherVerificationApprovedEmail,
+  sendResearcherVerificationRejectedEmail,
+  sendStudentVerificationApprovedEmail,
+  sendStudentVerificationRejectedEmail,
+} from "../../services/email/authEmails";
 
 export const documentVerificationRouter = Router();
 export const adminDocumentVerificationRouter = Router();
@@ -15,11 +21,53 @@ const receiveDocument = multer({
   limits: { files: 1, fields: 3, fieldSize: 512, fileSize: 5 * 1024 * 1024, parts: 4 },
 }).single("document");
 
+const receiveResearcherPaper = multer({
+  storage: multer.memoryStorage(),
+  limits: { files: 1, fields: 4, fieldSize: 1024, fileSize: 5 * 1024 * 1024, parts: 6 },
+}).single("document");
+
+const doiPattern = /^10\.\d{4,9}\/[-._;()/:A-Z0-9]+$/i;
+
 const claims = z.object({
   institution: z.string().trim().min(2).max(255),
   kind: z.enum(["STUDENT_ID", "ENROLLMENT_LETTER", "TUITION_RECEIPT"]),
 });
-const decision = z.object({ decision: z.enum(["APPROVE", "REJECT"]) });
+const REJECT_REASON_IDS = [
+  "BLURRY_IMAGE",
+  "NAME_MISMATCH",
+  "SCHOOL_MISMATCH",
+  "DATE_MISSING",
+  "DOCUMENT_EXPIRED",
+  "WRONG_DOCUMENT",
+  "CROPPED_CUTOFF",
+  "SUSPECTED_ALTERED",
+] as const;
+
+const REJECT_REASON_LABELS: Record<(typeof REJECT_REASON_IDS)[number], string> = {
+  BLURRY_IMAGE: "Photo is blurry or hard to read",
+  NAME_MISMATCH: "Name on the document doesn’t match the account",
+  SCHOOL_MISMATCH: "School on the document doesn’t match the claim",
+  DATE_MISSING: "No current enrollment date is visible",
+  DOCUMENT_EXPIRED: "Document looks expired or out of date",
+  WRONG_DOCUMENT: "Not a valid student ID or enrollment document",
+  CROPPED_CUTOFF: "Important details are cut off",
+  SUSPECTED_ALTERED: "Document looks edited or not authentic",
+};
+
+const decision = z
+  .object({
+    decision: z.enum(["APPROVE", "REJECT"]),
+    reasons: z.array(z.enum(REJECT_REASON_IDS)).max(8).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.decision === "REJECT" && (!value.reasons || value.reasons.length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Pick at least one rejection reason.",
+        path: ["reasons"],
+      });
+    }
+  });
 const identifier = z.string().uuid();
 const documentSignatures = [
   { mime: "image/png", signature: Buffer.from("89504e470d0a1a0a", "hex"), extension: "png" },
@@ -131,12 +179,101 @@ documentVerificationRouter.post("/", (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+documentVerificationRouter.post("/researcher", (req, res, next) => {
+  receiveResearcherPaper(req, res, (error) => {
+    if (error) { res.status(400).json({ message: "Upload one JPEG, PNG, or PDF up to 5 MB, or send a DOI." }); return; }
+    next();
+  });
+}, async (req: ReviewRequest, res, next) => {
+  const userId = req.user?.id;
+  if (!userId) { res.sendStatus(401); return; }
+  const rawDoi = typeof req.body?.doi === "string" ? req.body.doi.trim() : "";
+  const doi = rawDoi.replace(/^https?:\/\/(dx\.)?doi\.org\//i, "");
+  const institution = typeof req.body?.institution === "string" ? req.body.institution.trim().slice(0, 255) : "";
+  const document = req.file;
+  const format = document && documentSignatures.find(({ mime, signature }) =>
+    mime === document.mimetype && document.buffer.subarray(0, signature.length).equals(signature)
+  );
+  if (document && !format) {
+    res.status(400).json({ message: "The paper must be a JPEG, PNG, or PDF." });
+    return;
+  }
+  if (!doi && !format) {
+    res.status(400).json({ message: "Enter the DOI of your latest paper, or upload the paper." });
+    return;
+  }
+  if (doi && !doiPattern.test(doi)) {
+    res.status(400).json({ message: "Enter a DOI like 10.1000/example." });
+    return;
+  }
+  const key = evidenceKey();
+  if (format && !key) { res.status(503).json({ message: "Paper uploads are unavailable. Send the DOI instead." }); return; }
+
+  try {
+    const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"academic:document:" + userId}, 0))`;
+      const [orcid] = await tx.$queryRaw<{ orcid_id: string }[]>`
+        SELECT orcid_id FROM user_surveys WHERE user_id = ${userId} AND orcid_id IS NOT NULL
+      `;
+      if (!orcid?.orcid_id) return "ORCID";
+      const [quota] = await tx.$queryRaw<{ pending: boolean }[]>`
+        SELECT coalesce(bool_or(status = 'PENDING_REVIEW' AND review_deadline > now()), false) AS pending
+        FROM academic_document_reviews WHERE user_id = ${userId}
+      `;
+      if (quota.pending) return "PENDING";
+      const [user] = await tx.$queryRaw<{ full_name: string | null }[]>`SELECT full_name FROM users WHERE id = ${userId}`;
+      if (!user?.full_name?.trim()) return "NAME";
+      const id = randomUUID();
+      const reference = [institution, doi ? `DOI ${doi}` : ""].filter(Boolean).join(" · ") || "Paper upload";
+      await tx.$executeRaw`
+        INSERT INTO academic_document_reviews (id, user_id, claimed_name, institution_name, document_kind)
+        VALUES (${id}::uuid, ${userId}, ${user.full_name.trim()}, ${reference}, ${"RESEARCHER_PAPER"})
+      `;
+      if (format && key && document) {
+        const ciphertext = encrypt(document.buffer, id, key);
+        await tx.$executeRaw`
+          INSERT INTO academic_document_evidence (review_id, mime_type, ciphertext)
+          VALUES (${id}::uuid, ${format.mime}, ${ciphertext})
+        `;
+      }
+      return { id, document_kind: "RESEARCHER_PAPER", status: "PENDING_REVIEW", orcid_id: orcid.orcid_id };
+    });
+    if (result === "ORCID") { res.status(422).json({ message: "Add your ORCID iD before sending your paper." }); return; }
+    if (result === "PENDING") { res.status(409).json({ message: "You already have a submission awaiting review." }); return; }
+    if (result === "NAME") { res.status(422).json({ message: "Add your full name to your profile before submitting." }); return; }
+    res.status(201).json({ success: true, data: result });
+  } catch (error) { next(error); }
+});
+
 adminDocumentVerificationRouter.get("/", async (_req, res, next) => {
   try {
     const data = await prisma.$queryRaw`
-      SELECT r.id, r.claimed_name, r.institution_name, r.document_kind, r.created_at, r.review_deadline, e.mime_type
-      FROM academic_document_reviews r JOIN academic_document_evidence e ON e.review_id = r.id WHERE r.status = 'PENDING_REVIEW' AND review_deadline > now()
-      ORDER BY review_deadline LIMIT 50
+      SELECT
+        r.id,
+        r.user_id,
+        r.claimed_name,
+        r.institution_name,
+        r.document_kind,
+        r.created_at,
+        r.review_deadline,
+        e.mime_type,
+        COALESCE(us.orcid_id, oc.orcid_id) AS orcid_id,
+        u.email AS account_email,
+        aev.academic_email,
+        aev.institution_name AS email_institution_name,
+        CASE
+          WHEN aev.user_id IS NOT NULL AND aev.expires_at > now() THEN true
+          ELSE false
+        END AS school_email_verified
+      FROM academic_document_reviews r
+      LEFT JOIN academic_document_evidence e ON e.review_id = r.id
+      LEFT JOIN orcid_connections oc ON oc.user_id = r.user_id
+      LEFT JOIN user_surveys us ON us.user_id = r.user_id
+      JOIN users u ON u.id = r.user_id
+      LEFT JOIN academic_email_verifications aev ON aev.user_id = r.user_id
+      WHERE r.status = 'PENDING_REVIEW' AND r.review_deadline > now()
+      ORDER BY r.created_at ASC
+      LIMIT 50
     `;
     res.json({ success: true, data });
   } catch (error) { next(error); }
@@ -148,6 +285,7 @@ adminDocumentVerificationRouter.get("/:id/evidence", async (req, res, next) => {
   const id = parsed.data;
   const key = evidenceKey();
   if (!key) { res.sendStatus(503); return; }
+  const inline = req.query.inline === "1" || req.query.inline === "true";
   try {
     const [evidence] = await prisma.$queryRaw<{ mime_type: string; ciphertext: Uint8Array }[]>`
       SELECT e.mime_type, e.ciphertext FROM academic_document_evidence e
@@ -156,10 +294,18 @@ adminDocumentVerificationRouter.get("/:id/evidence", async (req, res, next) => {
     `;
     const format = documentSignatures.find(({ mime }) => mime === evidence?.mime_type);
     if (!format || !evidence) { res.sendStatus(404); return; }
+    const bytes = decrypt(evidence.ciphertext, id, key);
     res.set("X-Content-Type-Options", "nosniff");
-    res.type("application/octet-stream").attachment("enrollment-evidence." + format.extension);
-    res.set("Content-Type", "application/octet-stream");
-    res.send(decrypt(evidence.ciphertext, id, key));
+    res.set("Cache-Control", "private, no-store");
+    if (inline) {
+      res.type(format.mime);
+      res.set("Content-Disposition", `inline; filename="enrollment-evidence.${format.extension}"`);
+      res.send(bytes);
+      return;
+    }
+    res.type("application/octet-stream");
+    res.attachment("enrollment-evidence." + format.extension);
+    res.send(bytes);
   } catch (error) { next(error); }
 });
 
@@ -169,15 +315,25 @@ adminDocumentVerificationRouter.post("/:id/decide", async (req: ReviewRequest, r
   if (!id.success || !input.success || !req.adminUser) { res.sendStatus(400); return; }
   const adminId = req.adminUser.userId;
   const status = input.data.decision === "APPROVE" ? "VERIFIED" : "REJECTED";
+  const reasonIds = input.data.reasons ?? [];
+  const reasonLabels = reasonIds.map((id) => REJECT_REASON_LABELS[id]);
+  const auditAction =
+    status === "VERIFIED"
+      ? "DOCUMENT_APPROVED_AND_PURGED"
+      : `DOCUMENT_REJECTED_AND_PURGED:${reasonIds.join(",")}`;
   try {
     const updated = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      const [review] = await tx.$queryRaw<{ user_id: string }[]>`
-        SELECT user_id FROM academic_document_reviews
+      const [review] = await tx.$queryRaw<{
+        user_id: string;
+        claimed_name: string;
+        institution_name: string;
+        document_kind: string;
+      }[]>`
+        SELECT user_id, claimed_name, institution_name, document_kind FROM academic_document_reviews
         WHERE id = ${id.data}::uuid AND status = 'PENDING_REVIEW' AND review_deadline > now() FOR UPDATE
       `;
-      if (!review) return false;
-      const deleted = await tx.$executeRaw`DELETE FROM academic_document_evidence WHERE review_id = ${id.data}::uuid`;
-      if (!deleted) return false;
+      if (!review) return null;
+      await tx.$executeRaw`DELETE FROM academic_document_evidence WHERE review_id = ${id.data}::uuid`;
       await tx.$executeRaw`
         UPDATE academic_document_reviews SET status = ${status}, decided_at = now(), decided_by = ${adminId},
           enrollment_expires_at = CASE WHEN ${status} = 'VERIFIED' THEN now() + interval '365 days' END
@@ -185,12 +341,56 @@ adminDocumentVerificationRouter.post("/:id/decide", async (req: ReviewRequest, r
       `;
       await tx.$executeRaw`
         INSERT INTO academic_verification_audit (user_id, action)
-        VALUES (${review.user_id}, ${status === "VERIFIED" ? "DOCUMENT_APPROVED_AND_PURGED" : "DOCUMENT_REJECTED_AND_PURGED"})
+        VALUES (${review.user_id}, ${auditAction})
       `;
-      return true;
+      return review;
     });
     if (!updated) { res.status(409).json({ message: "This document is no longer awaiting review." }); return; }
-    res.json({ success: true, data: { status } });
+
+    const [user] = await prisma.$queryRaw<{ email: string; full_name: string | null }[]>`
+      SELECT email, full_name FROM users WHERE id = ${updated.user_id}
+    `;
+    const [academic] = await prisma.$queryRaw<{ academic_email: string }[]>`
+      SELECT academic_email FROM academic_email_verifications
+      WHERE user_id = ${updated.user_id} AND expires_at > now()
+    `;
+
+    let emailSent = false;
+    if (user?.email) {
+      const name = updated.claimed_name || user.full_name || "";
+      const school = updated.institution_name;
+      const researcher = updated.document_kind === "RESEARCHER_PAPER";
+      if (status === "VERIFIED") {
+        emailSent = researcher
+          ? await sendResearcherVerificationApprovedEmail(user.email, name)
+          : await sendStudentVerificationApprovedEmail(user.email, name, school);
+        if (
+          !researcher &&
+          academic?.academic_email &&
+          academic.academic_email.toLowerCase() !== user.email.toLowerCase()
+        ) {
+          await sendStudentVerificationApprovedEmail(
+            academic.academic_email,
+            name,
+            school,
+          );
+        }
+      } else {
+        emailSent = researcher
+          ? await sendResearcherVerificationRejectedEmail(user.email, name, reasonLabels)
+          : await sendStudentVerificationRejectedEmail(
+              user.email,
+              name,
+              school,
+              reasonLabels,
+            );
+      }
+    }
+
+    res.json({
+      success: true,
+      data: { status, email_sent: emailSent, reasons: reasonIds },
+    });
   } catch (error) { next(error); }
 });
 

@@ -34,6 +34,7 @@ export async function sendEmail({
   subject,
   html,
   text,
+  headers,
   attachments,
 }: EmailOptions) {
   const resend = await getResendClient();
@@ -64,6 +65,7 @@ export async function sendEmail({
         text: text || "This email requires an HTML viewer.",
         attachments,
         replyTo: REPLY_TO,
+        ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
       });
 
       if (error) {

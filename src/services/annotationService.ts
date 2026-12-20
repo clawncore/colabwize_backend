@@ -1,5 +1,12 @@
+import { createHash, randomUUID } from "crypto";
+import { Prisma } from "@prisma/client";
 import { initializePrisma } from "../lib/prisma-async";
 import logger from "../monitoring/logger";
+
+/** File rows that only anchor annotations on papers read from a URL or DOI. Not real uploads. */
+export const EXTERNAL_FILE_PREFIX = "external://";
+
+export const MAX_ANNOTATIONS_PER_FILE = 2000;
 
 export interface AnnotationData {
     fileId: string;
@@ -10,55 +17,116 @@ export interface AnnotationData {
     coordinates: any;
 }
 
+export interface AnnotationSyncItem {
+    id?: string;
+    type: string;
+    content?: string | null;
+    color?: string | null;
+    coordinates: Prisma.InputJsonValue;
+}
+
+const SAFE_ID = /^[A-Za-z0-9_-]{8,100}$/;
+
+/** Per-user anchor id for a paper key, so two people reading the same DOI never share a row. */
+export function externalFileId(userId: string, key: string): string {
+    return `ext-${createHash("sha256").update(`${userId}\n${key}`).digest("hex").slice(0, 32)}`;
+}
+
 export class AnnotationService {
     /**
-     * Ensures a File record exists for the given ID (e.g., DOI/URL)
+     * The File row annotations hang off. A file the user uploaded is used as-is; anything else
+     * (a DOI, URL or title) gets a private anchor row for this user.
      */
-    private static async ensureFileExists(fileId: string, userId: string) {
+    private static async resolveFileId(fileKey: string, userId: string): Promise<{ id: string; owned: boolean }> {
         const prisma = await initializePrisma();
+        const owned = await prisma.file.findFirst({ where: { id: fileKey, user_id: userId }, select: { id: true } });
+        if (owned) return { id: owned.id, owned: true };
+        return { id: externalFileId(userId, fileKey), owned: false };
+    }
 
-        // Check if it already exists
-        const existing = await prisma.file.findUnique({
-            where: { id: fileId }
-        });
-
-        if (existing) return existing;
-
-        // Create a "ghost" file record for a research paper
-        // This allows us to link annotations to non-uploaded papers (URLs/DOIs)
-        return await prisma.file.create({
-            data: {
-                id: fileId,
+    private static async ensureAnchor(fileKey: string, userId: string): Promise<string> {
+        const resolved = await this.resolveFileId(fileKey, userId);
+        if (resolved.owned) return resolved.id;
+        const prisma = await initializePrisma();
+        await prisma.file.upsert({
+            where: { id: resolved.id },
+            update: {},
+            create: {
+                id: resolved.id,
                 user_id: userId,
-                file_name: "Research Paper: " + fileId.substring(0, 30),
-                file_path: "external://" + fileId,
+                file_name: `Research paper: ${fileKey.substring(0, 60)}`,
+                file_path: `${EXTERNAL_FILE_PREFIX}${userId}/${resolved.id}`,
                 file_type: "application/pdf",
                 file_size: 0,
-                metadata: { source: "external_citation" }
-            }
+                metadata: { source: "external_citation", key: fileKey.substring(0, 500) },
+            },
         });
+        return resolved.id;
     }
 
     /**
-     * Get all annotations for a specific file
+     * Get all annotations for a specific file. Also returns this user's rows from before anchors
+     * were per-user (stored under the raw key).
      */
-    static async getFileAnnotations(fileId: string, userId: string) {
+    static async getFileAnnotations(fileKey: string, userId: string) {
         try {
-            // Ensure file entity exists so relations work
-            await this.ensureFileExists(fileId, userId);
-
+            const { id } = await this.resolveFileId(fileKey, userId);
             const prisma = await initializePrisma();
             return await prisma.annotation.findMany({
-                where: {
-                    file_id: fileId,
-                    user_id: userId,
-                },
-                orderBy: {
-                    created_at: "asc",
-                },
+                where: { user_id: userId, file_id: { in: id === fileKey ? [id] : [id, fileKey] } },
+                orderBy: { created_at: "asc" },
             });
         } catch (error: any) {
-            logger.error("Error fetching annotations", { fileId, userId, error: error.message });
+            logger.error("Error fetching annotations", { fileKey, userId, error: error.message });
+            throw error;
+        }
+    }
+
+    /**
+     * Replace this user's annotations on a file with the given set. The reader keeps the full set
+     * client-side (with undo), so saving the whole set keeps edits and deletions in step.
+     */
+    static async replaceFileAnnotations(fileKey: string, userId: string, items: AnnotationSyncItem[]) {
+        if (items.length > MAX_ANNOTATIONS_PER_FILE) {
+            throw new Error(`Too many annotations (max ${MAX_ANNOTATIONS_PER_FILE})`);
+        }
+        const prisma = await initializePrisma();
+        const fileId = await this.ensureAnchor(fileKey, userId);
+        const legacyIds = fileId === fileKey ? [fileId] : [fileId, fileKey];
+
+        // Keep the client's ids unless one is malformed, repeated, or already used by someone else.
+        const wanted = items.map((item) => item.id).filter((id): id is string => !!id && SAFE_ID.test(id));
+        const foreign = wanted.length
+            ? await prisma.annotation.findMany({
+                  where: { id: { in: wanted }, NOT: { user_id: userId, file_id: { in: legacyIds } } },
+                  select: { id: true },
+              })
+            : [];
+        const taken = new Set(foreign.map((row) => row.id));
+        const seen = new Set<string>();
+        const rows: Prisma.AnnotationCreateManyInput[] = items.map((item) => {
+            let id = item.id && SAFE_ID.test(item.id) && !taken.has(item.id) && !seen.has(item.id) ? item.id : randomUUID();
+            if (seen.has(id)) id = randomUUID();
+            seen.add(id);
+            return {
+                id,
+                file_id: fileId,
+                user_id: userId,
+                type: item.type,
+                content: item.content ?? null,
+                color: item.color ?? null,
+                coordinates: item.coordinates,
+            };
+        });
+
+        try {
+            await prisma.$transaction([
+                prisma.annotation.deleteMany({ where: { user_id: userId, file_id: { in: legacyIds } } }),
+                prisma.annotation.createMany({ data: rows }),
+            ]);
+            return { fileId, count: rows.length };
+        } catch (error: any) {
+            logger.error("Error replacing annotations", { fileKey, userId, error: error.message });
             throw error;
         }
     }
@@ -68,13 +136,11 @@ export class AnnotationService {
      */
     static async createAnnotation(data: AnnotationData) {
         try {
-            // Ensure file entity exists so relations work
-            await this.ensureFileExists(data.fileId, data.userId);
-
+            const fileId = await this.ensureAnchor(data.fileId, data.userId);
             const prisma = await initializePrisma();
             return await prisma.annotation.create({
                 data: {
-                    file_id: data.fileId,
+                    file_id: fileId,
                     user_id: data.userId,
                     content: data.content,
                     type: data.type,
@@ -83,7 +149,7 @@ export class AnnotationService {
                 },
             });
         } catch (error: any) {
-            logger.error("Error creating annotation", { data, error: error.message });
+            logger.error("Error creating annotation", { fileId: data.fileId, userId: data.userId, error: error.message });
             throw error;
         }
     }

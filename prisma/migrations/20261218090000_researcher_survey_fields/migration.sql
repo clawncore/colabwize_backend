@@ -1,0 +1,2 @@
+ALTER TABLE "user_surveys" ADD COLUMN IF NOT EXISTS "research_areas" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+ALTER TABLE "user_surveys" ADD COLUMN IF NOT EXISTS "has_published" BOOLEAN;

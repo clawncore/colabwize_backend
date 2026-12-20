@@ -85,6 +85,8 @@ import maintenanceStatusRouter from "../api/public/maintenance-status";
 import auditRouter from "../audit/index";
 import { initializeSubscriptionJobs } from "../jobs/subscriptionJobs";
 import { initializeSearchAlertJobs } from "../jobs/searchAlertJobs";
+import { initializeAccountDeletionJobs } from "../jobs/accountDeletionJobs";
+import accountRestoreRouter from "../api/account/restore";
 import adminRouter from "../admin/api/index";
 import observabilityRouter from "../admin/api/observability";
 import adminAuthRouter from "../admin/api/adminAuth";
@@ -99,6 +101,7 @@ import adminPulseRouter from "../admin/api/pulse";
 import adminAuthChallengeRouter from "../admin/api/auth-challenge";
 import adminDevicesRouter from "../admin/api/devices";
 import adminSecurityRouter from "../admin/api/security";
+import adminFeedbackRouter from "../admin/api/feedback";
 import adminPlatformRouter from "../admin/api/platform";
 import adminRemoteRouter from "../admin/api/remote";
 import publicBlogsRouter from "../api/blogs/index";
@@ -497,6 +500,7 @@ app.use("/api/admin/pulse", adminOperationRateLimiter, adminPulseRouter);
 app.use("/api/admin/auth-challenge", adminOperationRateLimiter, adminAuthChallengeRouter);
 app.use("/api/admin/devices", adminOperationRateLimiter, adminDevicesRouter);
 app.use("/api/admin/security", adminOperationRateLimiter, adminSecurityRouter);
+app.use("/api/admin/feedback", adminOperationRateLimiter, adminFeedbackRouter);
 app.use("/api/admin/platform", adminOperationRateLimiter, adminPlatformRouter);
 app.use("/api/admin/remote", adminOperationRateLimiter, adminRemoteRouter);
 app.use("/api/admin", adminOperationRateLimiter, adminRouter);
@@ -520,6 +524,7 @@ app.use("/api/behavioral-tracking", authMiddleware, behavioralTrackingRouter);
 
 // Users API (Authentication required)
 app.use("/api/users", authMiddleware, usersRouter);
+app.use("/api/account-restore", authLimiter, accountRestoreRouter);
 
 // Webhooks moved to before global express.json middleware
 // Moved to line ~88 to support raw body parsing
@@ -672,6 +677,7 @@ const startServer = async () => {
         RecycleBinService.scheduleCleanup();
         initializeSubscriptionJobs();
         initializeSearchAlertJobs();
+        initializeAccountDeletionJobs();
         logger.info("✅ Scheduled jobs initialized");
 
         // Publishing Platform (Phase 3): start the async export worker pool.

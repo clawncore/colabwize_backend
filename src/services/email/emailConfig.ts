@@ -29,6 +29,8 @@ export interface EmailOptions {
   subject: string;
   html: string;
   text?: string;
+  /** Extra SMTP/API headers (e.g. OTP-Token for mail clients) */
+  headers?: Record<string, string>;
   attachments?: Array<{
     filename: string;
     content: Buffer;

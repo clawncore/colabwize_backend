@@ -561,7 +561,7 @@ export class AnalyticsService {
     hours: Array<{ hour: number; sessions: number }>;
     scans: Array<{ score: number; classification: string; scannedAt: string; title: string }>;
   }> {
-    const safeWeeks = Math.min(Math.max(weeks, 4), 26);
+    const safeWeeks = Math.min(Math.max(weeks, 4), 53);
     const end = new Date();
     end.setHours(0, 0, 0, 0);
     const mondayOffset = (end.getDay() + 6) % 7;

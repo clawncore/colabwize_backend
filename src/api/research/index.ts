@@ -1,11 +1,13 @@
 import express, { Request, Response } from "express";
 import { initializePrisma } from "../../lib/prisma-async";
 import logger from "../../monitoring/logger";
+import { AIChatService } from "../../services/aiChatService";
 import { PaperDiscoveryService } from "../../services/paperDiscoveryService";
 import { OpenAIService } from "../../services/openaiService";
 import { z } from "zod";
 import { ChatWithPapersService } from "../../services/chatWithPapersService";
 import { loadManuscriptExcerpt } from "../../services/manuscriptExcerpt";
+import { PDF_CHAT_LOCKED_MESSAGE, canUsePdfChat } from "../../services/pdfChatLimits";
 import { checkProjectAccess } from "../../lib/auth-helpers";
 import { BillingGateway, BillingError } from "../../billing/BillingGateway";
 
@@ -169,7 +171,16 @@ router.post("/chat-project", async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
 
-    const { message, projectId, history = [] } = req.body;
+    const { message, projectId, history = [], sessionId } = req.body;
+    const chatSessionId = typeof sessionId === "string" && sessionId.length <= 100 ? sessionId : undefined;
+
+    if (!(await canUsePdfChat(userId, "project"))) {
+      return res.status(403).json({
+        success: false,
+        error: "PDF_CHAT_LOCKED",
+        message: PDF_CHAT_LOCKED_MESSAGE.project,
+      });
+    }
 
     if (!message || !projectId) {
       return res
@@ -218,7 +229,19 @@ router.post("/chat-project", async (req: Request, res: Response) => {
       relevantDocs = [];
     }
 
-    if (relevantDocs.length === 0) {
+    // Papers the user added to this project (fetched or uploaded) are searched too.
+    let paperDocs: any[] = [];
+    try {
+      paperDocs = await VectorStoreService.search(
+        message,
+        { type: "paper", projectId, userId },
+        4,
+      );
+    } catch (_paperErr) {
+      paperDocs = [];
+    }
+
+    if (relevantDocs.length === 0 && paperDocs.length === 0) {
       // Plain text only. The manuscript JSON stays in Postgres.
       const fallbackContext = await loadManuscriptExcerpt(projectId);
 
@@ -259,13 +282,23 @@ Please answer based on the provided content. If the content doesn't contain enou
         temperature: 0.7,
       });
       const fallbackResponse = await model.invoke(fallbackPrompt);
-      return res.json({ answer: fallbackResponse.content as string });
+      const fallbackAnswer = fallbackResponse.content as string;
+      if (chatSessionId) await AIChatService.appendExchange(chatSessionId, userId, String(message), fallbackAnswer);
+      return res.json({ answer: fallbackAnswer });
     }
 
-    // Build context from relevant documents
-    const context = relevantDocs
-      .map((doc: any, idx: number) => `[${idx + 1}] ${doc.pageContent}`)
+    // Build context from the manuscript and from the project's papers, labelled so the
+    // answer can say which one a point came from.
+    const manuscriptContext = relevantDocs
+      .map((doc: any, idx: number) => `[Manuscript ${idx + 1}] ${doc.pageContent}`)
       .join("\n\n");
+    const paperContext = paperDocs
+      .map(
+        (doc: any, idx: number) =>
+          `[Source ${idx + 1}: ${doc.metadata?.filename ?? "paper"}] ${doc.pageContent}`,
+      )
+      .join("\n\n");
+    const context = [manuscriptContext, paperContext].filter(Boolean).join("\n\n");
 
     // Build conversation history
     const conversationHistory = history
@@ -278,7 +311,7 @@ Please answer based on the provided content. If the content doesn't contain enou
     // Create prompt for LLM
     const prompt = `You are a helpful assistant answering questions about a project titled "${project.title}".
 
-Context from the project:
+Context from the project. "Manuscript" passages are the user's own writing; "Source" passages come from papers they added to this project, so say which one you are using:
 ${context}
 
 ${conversationHistory ? `Previous conversation:\n${conversationHistory}\n` : ""}
@@ -302,6 +335,7 @@ Please answer based on the provided context. If the context doesn't contain enou
     // Generate response
     const response = await model.invoke(prompt);
     const answer = response.content as string;
+    if (chatSessionId) await AIChatService.appendExchange(chatSessionId, userId, String(message), answer);
 
     return res.json({ answer });
   } catch (error: any) {
