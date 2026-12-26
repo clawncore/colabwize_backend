@@ -1,138 +1,52 @@
-# ColabWize — Policies
+# ColabWize — Current Policy Reference
 
-## Terms of Service
-**Last updated:** January 2026 | **URL:** colabwize.com/legal/terms
+This file is internal assistant reference material. Use the linked public pages as the source of truth and do not add claims that are not supported by the production application or a current signed agreement.
 
-### Key Points
-- Personal, non-commercial use license (grant of license, not transfer of title)
-- You own your content; we don't claim ownership
-- Prohibited: modification, commercial use, reverse engineering, removing copyright notices
-- You are responsible for: account confidentiality, all account activities, compliance with laws, uploaded content
-- Prohibited uses: unlawful purpose, regulations violation, IP infringement, harassment
-- Disclaimer: "as is" basis, no warranties
-- Limitation of liability: no damages for data loss, profit loss, business interruption
-- Governing law: United States
+## Public legal pages
 
-## Privacy Policy
-**Last updated:** January 2026 | **URL:** colabwize.com/legal/privacy
+- Terms: `colabwize.com/legal/terms`
+- Privacy: `colabwize.com/legal/privacy`
+- Cookie and browser storage: `colabwize.com/legal/cookies`
+- Privacy rights: `colabwize.com/legal/gdpr`
+- Security overview: `colabwize.com/legal/security`
+- Refunds and cancellations: `colabwize.com/legal/refund-policy`
+- Data Processing Addendum: `colabwize.com/legal/dpa`
+- Institutional Services Agreement: `colabwize.com/legal/institutional-agreement`
 
-### Data We Collect
-- Account info: name, email, password (encrypted)
-- Uploaded documents (stored securely)
-- Usage data: features used, time spent, actions taken
-- Payment info: processed by LemonSqueezy (we don't store card numbers)
+## Operating context
 
-### Google User Data
-- Strictly adheres to Google API Services User Data Policy
-- Limited Use requirements enforced
-- Google OAuth data: Name, Email, Profile Picture only
-- No Google user data used for advertising
+- ColabWize is currently operated from Andhra Pradesh, India.
+- Individual account minimum age is 16. Users below the age of legal majority must obtain any authorization required by applicable law.
+- The service processes account/profile data, academic documents, workspace content, collaboration and version history, writing/authorship activity, security and usage events, support messages, and billing records.
+- Account deletion locks the account for a 30-day restoration period. Deletion may be blocked while a paid plan remains active or a shared workspace has not been transferred. Shared records other members rely on can remain attributed to "Deleted user."
 
-### Data Security
-- TLS 1.3 encryption in transit
-- AES-256 encryption at rest
-- Regular security audits
-- SOC 2 Type II compliance
+## Product and data processing
 
-### Data Retention
-- Active account: data retained while account is active
-- After deletion: 30-day grace period, then permanent deletion
-- Backups: automatically purged after 90 days
+- AI features may send user-submitted text or topics to OpenAI or Google Gemini when the user invokes that feature. Do not promise a model provider's retention, training, or processing-region terms unless confirmed by the current provider agreement.
+- Connected services include Google Drive, Microsoft OneDrive, Zotero, and Mendeley. Use them only when a user authorizes the relevant integration.
+- Lemon Squeezy handles subscription checkout and billing. Do not say ColabWize stores full payment-card numbers.
+- Resend sends transactional/account email. EmailOctopus is used for marketing communications.
+- Google Analytics 4 is initialized only after analytics consent. The app also records operational product events.
+- The site loads third-party assets such as Google Fonts, Cloudinary and Unsplash media, and user-requested YouTube embeds; the browser may contact those providers directly.
+- Google reCAPTCHA may be used during authentication flows.
 
-### Your Rights
-- Access your data
-- Correct inaccurate data
-- Delete your account and data
-- Export your data
-- Opt out of marketing emails
+## Security statements
 
-### Contact
-- Privacy questions: privacy@colabwize.com
-- Data requests: privacy@colabwize.com
+- Supported application features include authentication, workspace roles, security/login logging, and optional two-factor authentication.
+- The service processes content server-side and is not end-to-end encrypted.
+- Do not claim SOC 2, ISO 27001, FERPA certification/compliance, a specific encryption standard, fixed data residency, an uptime SLA, quarterly penetration tests, 24/7 monitoring, or a backup-retention period unless verified for production and approved for publication.
 
-## FERPA Compliance
-**URL:** colabwize.com/docs/ferpa
+## Refunds and cancellations
 
-### Student Rights
-- Inspect and review educational records
-- Request amendments to records
-- Consent required for disclosure
-- Directory information protected with opt-out
+- Full refund requests may be made within 7 days of purchase.
+- Pro-rated refunds may be requested for annual subscriptions.
+- Credit packs are non-refundable and do not expire, subject to mandatory consumer rights.
+- Refer users to `billing@colabwize.com`; approved refunds are generally processed within 5–7 business days.
 
-### Data Security
-- Administrative, technical, physical safeguards
-- Student Privacy Officer: spo@colabwize.com
-- Complaints via U.S. Department of Education Family Policy Compliance Office
+## Contacts
 
-## Security Measures
-**URL:** colabwize.com/legal/security
-
-### Certifications
-- SOC 2 Type II
-- GDPR compliant
-- ISO 27001 (claimed)
-
-### Infrastructure
-- AWS hosting
-- 99.9% uptime SLA
-- Quarterly third-party penetration testing
-- 24/7 security monitoring
-
-### Encryption
-- TLS 1.3 in transit
-- AES-256 at rest
-- End-to-end encryption for sensitive data
-
-## Refund Policy
-**URL:** colabwize.com/legal/refund-policy
-
-### Rules
-- Full refund within 7 days of purchase
-- Pro-rated refund for annual plans
-- Credits are non-refundable (but never expire)
-- Contact billing@colabwize.com with account email and reason
-- Refunds process within 5-7 business days
-
-## Cookie Policy
-**URL:** colabwize.com/legal/cookies
-
-### Types of Cookies
-- Essential: required for login and core functionality
-- Analytics: help us understand how you use the platform
-- Marketing: used for targeted advertising (can be disabled)
-
-### Managing Cookies
-- Cookie consent banner on first visit
-- Disable non-essential cookies in Settings > Privacy
-- Browser settings can block all cookies (may break functionality)
-
-## Acceptable Use
-### Prohibited
-- Unlawful purpose
-- Harassment, abuse, defamation
-- IP infringement
-- Violation of regulations
-- Reverse engineering
-- Commercial use without license
-- Uploading malicious content
-
-## Academic Integrity
-### Our Stance
-- ColabWize helps you write original work
-- We verify citations, not generate them
-- Authorship certificates prove human effort
-- AI detection identifies non-human content
-- We do not help disguise AI work as human
-
-### What We Don't Do
-- Write papers for you
-- Generate citations without sources
-- Help bypass plagiarism detection
-- Assist with academic dishonesty
-
-## Contact
-- General: support@colabwize.com
-- Privacy: privacy@colabwize.com
-- Security: security@colabwize.com
-- Legal: legal@colabwize.com
-- Billing: billing@colabwize.com
+- Support: `support@colabwize.com`
+- Privacy: `privacy@colabwize.com`
+- Security: `security@colabwize.com`
+- Legal: `legal@colabwize.com`
+- Billing: `billing@colabwize.com`

@@ -1,6 +1,10 @@
 import { prisma } from "../lib/prisma";
 import { Readable } from "stream";
 import { TokenCrypto } from "./crypto/tokenCrypto";
+import {
+  assertAllowedDocumentFile,
+  isAllowedDocumentFile,
+} from "../utils/documentFileValidation";
 
 const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
 
@@ -197,15 +201,6 @@ export class OneDriveService {
 
     const data = await this.graphRequest(accessToken, url);
 
-    // Filter to document types we can import
-    const documentMimeTypes = new Set([
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      "application/pdf",
-      "text/plain",
-      "application/msword",
-      "application/rtf",
-    ]);
-
     // Parse @odata.nextLink to extract just the $skiptoken parameter
     // Microsoft returns a full URL like "https://graph.microsoft.com/v1.0/me/drive/root/children?$skiptoken=abc123"
     let nextPageToken: string | null = null;
@@ -221,7 +216,14 @@ export class OneDriveService {
 
     return {
       files: (data.value || [])
-        .filter((item: any) => !item.folder && documentMimeTypes.has(item.file?.mimeType || ""))
+        .filter((item: any) =>
+          !item.folder &&
+          isAllowedDocumentFile(
+            item.name,
+            item.file?.mimeType,
+            item.size,
+          ),
+        )
         .map((item: any) => ({
           id: item.id,
           name: item.name,
@@ -242,16 +244,25 @@ export class OneDriveService {
    * Download a file from OneDrive. Returns a readable stream.
    * Validates file size before streaming.
    */
-  static async getFileContent(userId: string, fileId: string) {
+  static async getFileContent(
+    userId: string,
+    fileId: string,
+    maxSizeBytes: number = this.maxDownloadSize,
+    validateDocument: boolean = false,
+  ) {
     const accessToken = await this.getAccessToken(userId);
 
     // Get file metadata first (includes size)
     const meta = await this.graphRequest(accessToken, `/me/drive/items/${fileId}`);
 
-    // Validate file size
-    if (meta.size && meta.size > this.maxDownloadSize) {
+    const mimeType = meta.file?.mimeType || "application/octet-stream";
+    if (validateDocument) {
+      assertAllowedDocumentFile(meta.name, mimeType);
+    }
+
+    if (meta.size && meta.size > maxSizeBytes) {
       const sizeMB = (meta.size / (1024 * 1024)).toFixed(1);
-      const limitMB = this.maxDownloadSize / (1024 * 1024);
+      const limitMB = maxSizeBytes / (1024 * 1024);
       throw new Error(`File too large (${sizeMB}MB). Maximum allowed: ${limitMB}MB.`);
     }
 

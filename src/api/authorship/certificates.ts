@@ -303,12 +303,15 @@ export const deleteCertificate = async (req: Request, res: Response) => {
     await RecycleBinService.addItemToRecycleBin(user.id, "certificate", {
       id: certificate.id,
       title: certificate.title,
-      description: `Certificate: ${certificate.title}`, // Optional description
+      description: `Certificate: ${certificate.title}`,
+      file_name: certificate.file_name,
       file_path: certificate.file_path,
       certificate_type: certificate.certificate_type,
       file_size: certificate.file_size,
+      status: certificate.status,
+      project_id: certificate.project_id,
       metadata: certificate.metadata,
-      created_at: certificate.created_at,
+      created_at: certificate.created_at.toISOString(),
     });
 
     await prisma.certificate.delete({

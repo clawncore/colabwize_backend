@@ -9,6 +9,7 @@ import logger from "../monitoring/logger";
 import { PdfConversionService } from "./pdfConversionService";
 import { WorkspaceActivityService } from "./workspaceActivityService";
 import { CitationMappingService } from "./citationMappingService";
+import { assertAllowedDocumentFile } from "../utils/documentFileValidation";
 
 interface ExtendedRequest extends Request {
   user?: {
@@ -30,6 +31,8 @@ export class DocumentUploadService {
     workspaceId?: string,
     linkedLibrary?: string | null,
   ) {
+    assertAllowedDocumentFile(file.originalname, file.mimetype, file.size);
+
     // Extract text/html from the uploaded document
     const { content: extractedContent, format } =
       await this.extractTextFromDocument(file);
@@ -356,31 +359,46 @@ export class DocumentUploadService {
       );
     }
 
-    // Get full project details for recycle bin
-    const fullProject = await prisma.project.findUnique({
-      where: { id: projectId },
-    });
+    const projectSnapshot =
+      await RecycleBinService.buildProjectSnapshot(projectId);
 
-    if (fullProject) {
-      // Add to recycle bin
-      await RecycleBinService.addItemToRecycleBin(userId, "project", {
-        id: fullProject.id,
-        title: fullProject.title,
-        description: fullProject.description,
-        content: fullProject.content,
-        word_count: fullProject.word_count,
-        file_path: fullProject.file_path,
-        file_type: fullProject.file_type,
-      });
+    let recycledItemId: string | null = null;
+    if (projectSnapshot) {
+      const recycledItem = await RecycleBinService.addItemToRecycleBin(
+        userId,
+        "project",
+        projectSnapshot,
+      );
+      recycledItemId = recycledItem.id;
     }
 
-    // Delete project record by ID (safe since we verified ownership)
-    const deletedProject = await prisma.project.delete({
-      where: {
-        id: projectId,
-      },
-    });
+    try {
+      // These relations do not cascade, so they must be removed before the project.
+      await prisma.$transaction([
+        prisma.documentVersion.deleteMany({ where: { project_id: projectId } }),
+        prisma.versionSchedule.deleteMany({ where: { project_id: projectId } }),
+        prisma.collaboratorPresence.deleteMany({
+          where: { project_id: projectId },
+        }),
+        prisma.documentShareSettings.deleteMany({
+          where: { project_id: projectId },
+        }),
+        prisma.project.delete({
+          where: {
+            id: projectId,
+          },
+        }),
+      ]);
+    } catch (error) {
+      if (recycledItemId) {
+        await prisma.recycledItem.delete({ where: { id: recycledItemId } }).catch(
+          () => undefined,
+        );
+      }
+      throw error;
+    }
 
+    const deletedProject = project;
     return deletedProject;
   }
 

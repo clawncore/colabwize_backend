@@ -6,6 +6,7 @@ import { authenticateExpressRequest } from "../../middleware/auth";
 import { DocumentUploadService } from "../../services/documentUploadService";
 import logger from "../../monitoring/logger";
 import { getSafeString } from "../../utils/requestHelpers";
+import { getDocumentFileValidationError } from "../../utils/documentFileValidation";
 
 // Extend the Express Request type to include user property
 interface AuthenticatedRequest extends Request {
@@ -14,6 +15,7 @@ interface AuthenticatedRequest extends Request {
     email: string;
     full_name?: string;
   };
+  fileValidationError?: string;
 }
 
 const router = Router();
@@ -41,44 +43,15 @@ const upload = multer({
     fileSize: 10 * 1024 * 1024, // 10MB limit
   },
   fileFilter: (req, file, cb) => {
-    // Allowed extensions
-    const allowedExtensions = [".pdf", ".docx", ".txt", ".rtf", ".odt"];
-    const ext = path.extname(file.originalname).toLowerCase();
-
-    // Check MIME type or extension
-    // We prioritize extension check because some browsers/OSs/Postman might send generic MIME types
-    if (allowedExtensions.includes(ext)) {
-      return cb(null, true);
-    }
-
-    // Also allow by mimetype just in case
-    const allowedMimeTypes = [
-      "application/pdf",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document", // docx
-      "text/plain", // txt
-      "application/rtf",
-      "text/rtf", // rtf
-      "application/vnd.oasis.opendocument.text", // odt
-      "application/octet-stream", // fallback
-    ];
-
-    if (allowedMimeTypes.includes(file.mimetype)) {
-      return cb(null, true);
-    }
-
-    console.log("File upload rejected:", {
-      originalname: file.originalname,
-      mimetype: file.mimetype,
-      ext,
-      allowedMimeTypes,
-      allowedExtensions,
-    });
-
-    cb(
-      new Error(
-        "Error: Invalid file type! Only PDF, DOCX, TXT, RTF, and ODT files are allowed.",
-      ),
+    const validationError = getDocumentFileValidationError(
+      file.originalname,
+      file.mimetype,
     );
+    if (validationError) {
+      (req as AuthenticatedRequest).fileValidationError = validationError.message;
+      return cb(null, false);
+    }
+    cb(null, true);
   },
 });
 
@@ -98,7 +71,9 @@ router.post(
       }
 
       if (!req.file) {
-        return res.status(400).json({ error: "Document file is required" });
+        return res.status(400).json({
+          error: req.fileValidationError || "Document file is required",
+        });
       }
 
       // Create project with uploaded document

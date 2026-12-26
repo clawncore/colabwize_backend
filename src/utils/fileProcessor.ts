@@ -2,66 +2,7 @@ import logger from "../monitoring/logger";
 import * as mammoth from "mammoth";
 // Use the version of generateJSON compatible with Tiptap v2
 import { generateJSON } from "@tiptap/html";
-
-// Import available extensions to preserve more formatting
-import Document from "@tiptap/extension-document";
-import Paragraph from "@tiptap/extension-paragraph";
-import Text from "@tiptap/extension-text";
-import Bold from "@tiptap/extension-bold";
-import Italic from "@tiptap/extension-italic";
-import Underline from "@tiptap/extension-underline";
-import Strike from "@tiptap/extension-strike";
-import Code from "@tiptap/extension-code";
-import Heading from "@tiptap/extension-heading";
-import BulletList from "@tiptap/extension-bullet-list";
-import OrderedList from "@tiptap/extension-ordered-list";
-import ListItem from "@tiptap/extension-list-item";
-import Blockquote from "@tiptap/extension-blockquote";
-import HorizontalRule from "@tiptap/extension-horizontal-rule";
-import Link from "@tiptap/extension-link";
-import { CalloutBlockExtension } from "../extensions/CalloutBlockExtension";
-import { QuoteBlockExtension } from "../extensions/QuoteBlockExtension";
-import { PricingTableExtension } from "../extensions/PricingTableExtension";
-import { VisualElementExtension } from "../extensions/VisualElementExtension";
-import { AuthorBlockExtension } from "../extensions/AuthorBlockExtension";
-import { AuthorExtension } from "../extensions/AuthorExtension";
-import { SectionExtension } from "../extensions/SectionExtension";
-import { KeywordsExtension } from "../extensions/KeywordsExtension";
-import { CustomCodeBlockExtension } from "../extensions/CustomCodeBlockExtension";
-import { FigureExtension } from "../extensions/FigureExtension";
-import { ListExtension } from "../extensions/ListExtension";
-import { CoverPageExtension } from "../extensions/CoverPageExtension";
-
-// Define the extensions array for reuse with richer formatting support
-const tipTapExtensions = [
-  Document,
-  Paragraph,
-  Text,
-  Bold,
-  Italic,
-  Underline,
-  Strike,
-  Code,
-  Heading,
-  BulletList,
-  OrderedList,
-  ListItem,
-  Blockquote,
-  HorizontalRule,
-  Link,
-  CalloutBlockExtension,
-  QuoteBlockExtension,
-  PricingTableExtension,
-  VisualElementExtension,
-  AuthorBlockExtension,
-  AuthorExtension,
-  SectionExtension,
-  KeywordsExtension,
-  CustomCodeBlockExtension,
-  FigureExtension,
-  ListExtension,
-  CoverPageExtension,
-];
+import { documentTiptapExtensions } from "./documentTiptapExtensions";
 
 /**
  * Process different file types and extract formatted content
@@ -82,7 +23,7 @@ export async function processFileContent(
         content = fileData;
         wordCount = content.trim().split(/\s+/).length;
         // Convert plain text to Tiptap JSON format
-        content = generateJSON(content, tipTapExtensions);
+        content = generateJSON(content, documentTiptapExtensions);
         break;
 
       case "application/msword":
@@ -116,7 +57,7 @@ export async function processFileContent(
             const htmlContent = result.value;
 
             // Convert HTML to Tiptap JSON format
-            content = generateJSON(htmlContent, tipTapExtensions);
+            content = generateJSON(htmlContent, documentTiptapExtensions);
 
             // Calculate word count from the HTML text content by stripping HTML tags
             const strippedText = htmlContent
@@ -173,7 +114,7 @@ export async function processFileContent(
           const pdfText = pdfData.text;
 
           // Convert plain text to Tiptap JSON format
-          content = generateJSON(pdfText, tipTapExtensions);
+          content = generateJSON(pdfText, documentTiptapExtensions);
 
           wordCount = pdfText.trim().split(/\s+/).length;
           logger.debug("PDF processing completed successfully");
@@ -210,7 +151,7 @@ export async function processFileContent(
         content = fileData;
         wordCount = content.trim().split(/\s+/).length;
         // Convert plain text to Tiptap JSON format
-        content = generateJSON(content, tipTapExtensions);
+        content = generateJSON(content, documentTiptapExtensions);
         break;
     }
 

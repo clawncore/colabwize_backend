@@ -151,7 +151,6 @@ function cleanupStaleTempFiles(): void {
 }
 
 // Start Scheduled Tasks
-scheduleCleanupTask();
 scheduleVersionCleanupTask();
 scheduleVersionSchedulingTask();
 scheduleTaskReminderTask();

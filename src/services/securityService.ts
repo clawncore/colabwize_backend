@@ -1,7 +1,7 @@
 import logger from "../monitoring/logger";
 import { prisma } from "../lib/prisma";
-import { detectBrowser, detectDeviceType, detectOS, getDeviceLabel, formatIpAddress } from "../utils/browserDetection";
-import { getLocationFromIp } from "../utils/ipGeolocation";
+import { detectBrowser, detectDeviceType, detectOS, getDeviceLabel, formatIpAddress, isLoopbackAddress } from "../utils/browserDetection";
+import { getLocationFromIp, getPublicIp } from "../utils/ipGeolocation";
 import { EmailService } from "./emailService";
 import { SecretsService } from "../services/secrets-service";
 
@@ -19,34 +19,64 @@ export class SecurityService {
    * Returning a single index guarantees a caller can never end up with two rows
    * both flagged as the current device.
    */
-  private static resolveOwnSessionIndex(sessions: any[], req: any): number {
+  private static sessionIp(session: { ip_address?: string | null }): string {
+    return formatIpAddress(null, session.ip_address || "") || session.ip_address || "";
+  }
+
+  /**
+   * Login records store a public IP when the request itself is loopback, so a
+   * local session list must resolve the same public address before matching.
+   */
+  private static async resolveRequestIp(req: any): Promise<string> {
     const xForwardedFor = req?.headers?.["x-forwarded-for"] as string | undefined;
     const directIp = req?.ip || req?.connection?.remoteAddress || "unknown";
-    const currentIp = formatIpAddress(xForwardedFor || null, directIp);
+    let currentIp = formatIpAddress(xForwardedFor || null, directIp);
+    if (!currentIp || currentIp === "Unknown" || isLoopbackAddress(currentIp)) {
+      const publicIp = await getPublicIp();
+      if (publicIp) currentIp = publicIp;
+    }
+    return currentIp;
+  }
+
+  private static async resolveOwnSessionIndex(sessions: any[], req: any): Promise<number> {
+    const currentIp = await SecurityService.resolveRequestIp(req);
     const requestUserAgent = (req?.headers?.["user-agent"] as string) || "";
 
-    if (!currentIp || currentIp === "Unknown") return -1;
-
-    const sameIp = sessions.filter(
-      (session) => !!session.ip_address && session.ip_address === currentIp,
-    );
-    if (sameIp.length === 0) return -1;
-
-    // Unambiguous when only one session shares this IP.
-    if (sameIp.length === 1) return sessions.indexOf(sameIp[0]);
-
-    // Several sessions share the IP - disambiguate on the user agent.
-    if (requestUserAgent) {
-      const byAgent = sameIp.filter(
-        (session) => !!session.device_info && session.device_info === requestUserAgent,
+    if (currentIp && currentIp !== "Unknown") {
+      const sameIp = sessions.filter(
+        (session) => !!session.ip_address && SecurityService.sessionIp(session) === currentIp,
       );
-      if (byAgent.length > 0) return sessions.indexOf(byAgent[0]);
+      if (sameIp.length === 1) return sessions.indexOf(sameIp[0]);
+
+      if (sameIp.length > 1) {
+        if (requestUserAgent) {
+          const byAgent = sameIp.filter(
+            (session) => !!session.device_info && session.device_info === requestUserAgent,
+          );
+          if (byAgent.length > 0) {
+            const flagged = byAgent.find((session) => session.is_current === true);
+            return sessions.indexOf(flagged ?? byAgent[0]);
+          }
+        }
+
+        return sessions.indexOf(
+          sameIp.find((session) => session.is_current === true) ?? sameIp[0],
+        );
+      }
     }
 
-    // Same IP, no usable agent match - fall back to the most recent login.
-    return sessions.indexOf(
-      sameIp.find((session) => session.is_current === true) ?? sameIp[0],
-    );
+    if (requestUserAgent) {
+      const byAgent = sessions.filter(
+        (session) => !!session.device_info && session.device_info === requestUserAgent,
+      );
+      if (byAgent.length === 1) return sessions.indexOf(byAgent[0]);
+      if (byAgent.length > 1) {
+        const flagged = byAgent.find((session) => session.is_current === true);
+        if (flagged) return sessions.indexOf(flagged);
+      }
+    }
+
+    return -1;
   }
 
   /**
@@ -70,7 +100,7 @@ export class SecurityService {
         ],
       });
 
-      const currentIndex = SecurityService.resolveOwnSessionIndex(userSessions, req);
+      const currentIndex = await SecurityService.resolveOwnSessionIndex(userSessions, req);
 
       const sessions = userSessions.map((session: any, index: number) => {
         const browserInfo = detectBrowser(session.device_info || "");
@@ -205,7 +235,7 @@ export class SecurityService {
         ],
       });
 
-      const ownIndex = SecurityService.resolveOwnSessionIndex(liveSessions, req);
+      const ownIndex = await SecurityService.resolveOwnSessionIndex(liveSessions, req);
       const ownSessionId =
         ownIndex >= 0 ? (liveSessions[ownIndex] as any).session_id : undefined;
 
