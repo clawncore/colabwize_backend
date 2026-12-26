@@ -104,7 +104,7 @@ export function buildExportPreviewPieces(input: ExportPreviewInput): ExportPrevi
   };
 
   // Separate Figures document (mirrors buildSubmissionPackage's Figures.html).
-  if (figurePlacement !== "inline" && index.figures.length > 0) {
+  if ((figurePlacement === "separate-doc" || figurePlacement === "end") && index.figures.length > 0) {
     const figBlocks: BlockNode[] = [];
     for (const e of index.figures) {
       const fig = findFigure(augmented, e.internalId);
@@ -119,7 +119,7 @@ export function buildExportPreviewPieces(input: ExportPreviewInput): ExportPrevi
   }
 
   // Separate Tables document (mirrors buildSubmissionPackage's Tables.html).
-  if (tablePlacement !== "inline" && index.tables.length > 0) {
+  if ((tablePlacement === "separate-doc" || tablePlacement === "end" || tablePlacement === "appendix") && index.tables.length > 0) {
     const tabBlocks: BlockNode[] = [];
     for (const e of index.tables) {
       const tbl = findTable(augmented, e.internalId);

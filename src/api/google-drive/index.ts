@@ -11,6 +11,12 @@ import path from "path";
 import fs from "fs";
 import { promisify } from "util";
 import { pipeline, Readable } from "stream";
+import { randomUUID } from "crypto";
+import {
+  assertAllowedDocumentFile,
+  DocumentFileValidationError,
+  MAX_DOCUMENT_UPLOAD_SIZE_BYTES,
+} from "../../utils/documentFileValidation";
 
 const streamPipeline = promisify(pipeline);
 
@@ -70,10 +76,15 @@ router.post("/create-project", authenticateHybridRequest, async (req: Request, r
       return res.status(400).json({ error: "Missing fileId or title" });
     }
 
-    const { stream, fileName, mimeType } = await GoogleDriveService.getFileContent(userId, fileId);
+    const { stream, fileName, mimeType } = await GoogleDriveService.getFileContent(
+      userId,
+      fileId,
+      MAX_DOCUMENT_UPLOAD_SIZE_BYTES,
+      true,
+    );
 
     ensureUploadDir();
-    const tempFileName = `gd-${Date.now()}-${fileName}`;
+    const tempFileName = `gd-${randomUUID()}${path.extname(fileName).toLowerCase()}`;
     tempPath = path.join(UPLOAD_DIR, tempFileName);
     await streamPipeline(stream, fs.createWriteStream(tempPath));
 
@@ -138,7 +149,12 @@ router.post("/import", authenticateHybridRequest, importLimiter, async (req: Req
       return res.status(400).json({ error: "Missing projectId or fileId" });
     }
 
-    const { stream: gdStream, fileName, mimeType } = await GoogleDriveService.getFileContent(userId, fileId);
+    const { stream: gdStream, fileName, mimeType } = await GoogleDriveService.getFileContent(
+      userId,
+      fileId,
+      MAX_DOCUMENT_UPLOAD_SIZE_BYTES,
+      true,
+    );
 
     if (!fileName) {
       return res.status(400).json({ error: "Could not determine file name from Google Drive" });
@@ -148,11 +164,12 @@ router.post("/import", authenticateHybridRequest, importLimiter, async (req: Req
 
     // Stream to temp file
     ensureUploadDir();
-    const tempFileName = `gd-import-${Date.now()}-${fileName}`;
+    const tempFileName = `gd-import-${randomUUID()}${path.extname(fileName).toLowerCase()}`;
     tempPath = path.join(UPLOAD_DIR, tempFileName);
     await streamPipeline(gdStream, fs.createWriteStream(tempPath));
 
     const fileSize = fs.statSync(tempPath).size;
+    assertAllowedDocumentFile(fileName, safeMimeType, fileSize);
 
     // Check storage limit
     const storageInfo = await StorageService.getUserStorageInfo(userId);
@@ -216,6 +233,9 @@ function sanitizeErrorMessage(msg: string): string {
 function handleCloudError(res: Response, error: any): Response {
   const msg = error.message || String(error);
   const friendly = sanitizeErrorMessage(msg);
+  if (error instanceof DocumentFileValidationError) {
+    return res.status(error.statusCode).json({ error: friendly });
+  }
   if (msg.includes("not connected") || msg.includes("token") || msg.includes("reconnect")) {
     return res.status(401).json({ error: friendly });
   }

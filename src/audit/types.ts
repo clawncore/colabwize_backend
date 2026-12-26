@@ -28,7 +28,7 @@ export interface AuditSummaryMetrics {
     uncitedReferences: number;      // Bibliography entries without matching citations
     invalidUrls: number;
     formattingErrors: number;
-    complianceScore: number;
+    complianceScore: number | null;
     sourceHealth?: {
         peerReviewed: number;
         web: number;
@@ -49,6 +49,8 @@ export interface AuditLocation {
     endPos?: number;
 }
 
+export type AuditFixAction = "REMOVE" | "RESOLVE" | "SEARCH";
+
 export interface AuditIssue {
     id: string;
     category?: AuditIssueCategory | string;
@@ -60,6 +62,10 @@ export interface AuditIssue {
     suggestedFix?: string;
     suggestedItems?: unknown[];
     autoFixAvailable: boolean;
+    /** Editor fix handler key — REMOVE / SEARCH / RESOLVE */
+    action?: AuditFixAction;
+    citationText?: string;
+    selectedSource?: { title?: string; doi?: string; url?: string };
 }
 
 export interface LinkValidationReport {
@@ -86,9 +92,12 @@ export interface AuditReport {
     duplicates: DuplicateCluster[];
     // Extended fields for DB verification modal
     integrityIndex?: number;
+    partial?: boolean;
+    verificationCoverage?: { checked: number; total: number };
     scoreBreakdown?: unknown[];
     flags?: unknown[];
     verificationResults?: unknown[];
+    citationRecords?: unknown[];
     tierMetadata?: unknown;
 }
 

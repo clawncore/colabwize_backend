@@ -1,5 +1,8 @@
+import { findAccessibleAuthorshipProject } from "./projectAccess";
 import express, { Request, Response } from "express";
 import { ActivityTrackingService } from "../../services/activityTrackingService";
+import { AuthorshipConfidenceService } from "../../services/authorshipConfidenceService";
+import { prisma } from "../../lib/prisma";
 import { authenticateExpressRequest } from "../../middleware/auth";
 import logger from "../../monitoring/logger";
 import { getSafeString } from "../../utils/requestHelpers";
@@ -104,14 +107,39 @@ router.get(
         });
       }
 
-      const stats = await ActivityTrackingService.getActivityStats(
-        projectId as string,
-        userId
-      );
+      const project = await findAccessibleAuthorshipProject(projectId as string, userId);
+      if (!project) {
+        return res.status(403).json({ success: false, error: "You do not have access to this project" });
+      }
+
+      const report = await AuthorshipConfidenceService.evaluate(projectId as string, userId);
+      const observed = report.observed;
+      const stats = {
+        projectId,
+        userId,
+        projectTitle: project?.title || "Untitled Project",
+        wordCount: project?.word_count || 0,
+        totalTimeInvestedMinutes: observed?.writingMinutes ?? 0,
+        firstEditDate: observed?.firstEditAt,
+        lastEditDate: observed?.lastEditAt,
+        activeDays: observed?.activeDays ?? 0,
+        totalSessions: observed?.sessionCount ?? 0,
+        manualEditsCount: observed?.serverEditCount ?? 0,
+        totalCharacterChanges: observed?.characterChanges ?? 0,
+        averageEditSize:
+          observed && observed.serverEditCount > 0
+            ? Math.round(observed.characterChanges / observed.serverEditCount)
+            : 0,
+        aiAssistedPercentage: observed?.aiSharePercent ?? 0,
+        aiRequestCount: report.evidenceSummary.aiAssistedEvidence,
+        sessionFrequency: observed && observed.sessionCount > 1 ? "Multiple sessions" : observed?.sessionCount === 1 ? "Single session" : "No activity",
+        peakEditingHours: observed?.peakEditingHours ?? [],
+      };
 
       return res.status(200).json({
         success: true,
         data: stats,
+        ...(req.query.includeConfidence === "true" ? { confidenceReport: report } : {}),
       });
     } catch (error: any) {
       logger.error("Error getting authorship stats", {

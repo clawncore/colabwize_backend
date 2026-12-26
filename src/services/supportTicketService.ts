@@ -2,6 +2,7 @@ import { prisma } from "../lib/prisma";
 import logger from "../monitoring/logger";
 import { EmailService } from "./emailService";
 import SecretsService from "./secrets-service";
+import { SupabaseStorageService } from "./supabaseStorageService";
 
 interface SupportTicket {
   id: string;
@@ -21,6 +22,18 @@ interface SupportTicket {
 }
 
 export class SupportTicketService {
+  private static async resolveAttachment<T extends { attachment_url: string | null }>(ticket: T): Promise<T> {
+    if (!ticket.attachment_url?.startsWith("support-storage:")) return ticket;
+    const filePath = ticket.attachment_url.slice("support-storage:".length);
+    try {
+      return { ...ticket, attachment_url: await SupabaseStorageService.createSignedUrl(filePath, 3600, { download: true }) };
+    } catch (error) {
+      logger.error("Could not create support attachment download link", { error });
+      // An unavailable attachment must not turn a successfully saved ticket into a retry.
+      return { ...ticket, attachment_url: null, attachment_unavailable: true };
+    }
+  }
+
   // Create a new support ticket
   static async createSupportTicket(
     ticketData: Omit<
@@ -29,6 +42,10 @@ export class SupportTicketService {
     >
   ): Promise<SupportTicket> {
     try {
+      if (ticketData.attachment_url?.startsWith("support-storage:") &&
+          (!ticketData.user_id || !ticketData.attachment_url.startsWith(`support-storage:${ticketData.user_id}/`))) {
+        throw new Error("Attachment does not belong to this user");
+      }
       const ticket = await prisma.supportTicket.create({
         data: {
           user_id: ticketData.user_id || undefined,
@@ -62,7 +79,7 @@ export class SupportTicketService {
         `A new support ticket has been submitted: "${ticket.subject}" with priority ${ticket.priority}`
       );
 
-      return ticket;
+      return await this.resolveAttachment(ticket);
     } catch (error) {
       logger.error("Error creating support ticket:", error);
       throw new Error("Failed to create support ticket");
@@ -72,7 +89,7 @@ export class SupportTicketService {
   // Get tickets for a user
   static async getUserTickets(userId: string): Promise<SupportTicket[]> {
     try {
-      return await prisma.supportTicket.findMany({
+      const tickets = await prisma.supportTicket.findMany({
         where: {
           user_id: userId,
         },
@@ -80,6 +97,7 @@ export class SupportTicketService {
           created_at: "desc",
         },
       });
+      return await Promise.all(tickets.map((ticket: SupportTicket) => this.resolveAttachment(ticket)));
     } catch (error) {
       logger.error("Error fetching user tickets:", error);
       throw new Error("Failed to fetch user tickets");
@@ -108,7 +126,7 @@ export class SupportTicketService {
         throw new Error("Unauthorized access to ticket");
       }
 
-      return ticket;
+      return await this.resolveAttachment(ticket);
     } catch (error) {
       logger.error("Error fetching ticket by ID:", error);
       throw new Error("Failed to fetch ticket");

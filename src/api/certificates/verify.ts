@@ -2,12 +2,12 @@ import express, { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
 import { sendJsonResponse, sendErrorResponse } from "../../lib/api-response";
 import logger from "../../monitoring/logger";
-import { AuthorshipConfidenceService } from "../../services/authorshipConfidenceService";
+import { AUTHORSHIP_SCORING_VERSION, checkAuthorshipReceipt } from "../../services/authorshipReceipt";
 
 const router = express.Router();
 
 /**
- * GET /api/certificates/verify/:certificateId
+ * GET /api/authorship/verify/:certificateId
  * Public verification endpoint
  */
 router.get("/verify/:certificateId", async (req: Request, res: Response) => {
@@ -27,12 +27,6 @@ router.get("/verify/:certificateId", async (req: Request, res: Response) => {
             full_name: true,
           },
         },
-        project: {
-          select: {
-            title: true,
-            word_count: true,
-          },
-        },
       },
     });
 
@@ -40,20 +34,38 @@ router.get("/verify/:certificateId", async (req: Request, res: Response) => {
       return sendErrorResponse(res, 404, "Certificate not found");
     }
 
-    const confidenceReport = certificate.project_id
-      ? await AuthorshipConfidenceService.getLatestReport(certificate.project_id, certificate.user_id).catch(() => null)
+    const metadata = certificate.metadata && typeof certificate.metadata === "object" && !Array.isArray(certificate.metadata)
+      ? certificate.metadata as { issuedReceipt?: unknown; issuedReport?: unknown; previewUrl?: unknown }
+      : undefined;
+    const confidenceReport = isFullConfidenceReport(metadata?.issuedReport) ? metadata.issuedReport : null;
+    const checked = metadata && "issuedReceipt" in metadata
+      ? checkAuthorshipReceipt(metadata.issuedReceipt, certificate.id, metadata.issuedReport)
       : null;
+    if (checked?.status === "unavailable") {
+      return sendErrorResponse(res, 503, "Certificate verification is temporarily unavailable");
+    }
+    if (checked?.status === "invalid") {
+      return sendErrorResponse(res, 409, "The issued certificate receipt could not be verified");
+    }
+    const receipt = checked?.receipt;
 
-    // Return limited public data
     const publicData = {
       id: certificate.id,
-      isValid: true,
-      issuedAt: certificate.created_at,
-      recipient: certificate.user?.full_name || "ColabWize User",
-      projectTitle: certificate.project?.title || "Untitled Project",
-      wordCount: certificate.project?.word_count || 0,
-      metadata: certificate.metadata,
-      confidenceReport: confidenceReport ? {
+      isValid: certificate.status === "completed" && checked?.status === "sealed",
+      issuedAt: receipt?.issuedAt ?? certificate.created_at,
+      recipient: receipt?.recipient ?? certificate.user?.full_name ?? "ColabWize User",
+      projectTitle: receipt?.projectTitle ?? "Unverified manuscript",
+      wordCount: receipt?.wordCount ?? 0,
+      metadata: typeof metadata?.previewUrl === "string" ? { previewUrl: metadata.previewUrl } : null,
+      verification: receipt ? {
+        status: checked?.status,
+        revisionSha256: receipt.revisionSha256,
+        revisionSavedAt: receipt.revisionSavedAt,
+        scoringVersion: receipt.scoringVersion,
+        pdfSha256: receipt.pdfSha256,
+      } : { status: "legacy" },
+      confidenceReport: checked?.status === "sealed" && certificate.status === "completed" &&
+        receipt?.scoringVersion === AUTHORSHIP_SCORING_VERSION && confidenceReport ? {
         overallReliability: confidenceReport.overallReliability,
         attributionConfidence: confidenceReport.attributionConfidence,
         contributionConfidence: confidenceReport.contributionConfidence,
@@ -75,3 +87,19 @@ router.get("/verify/:certificateId", async (req: Request, res: Response) => {
 });
 
 export default router;
+
+function isFullConfidenceReport(value: unknown): value is {
+  overallReliability: { label: string; score: number; confidenceInterval: [number, number]; rationale: string[] };
+  attributionConfidence: { label: string; score: number };
+  contributionConfidence: { label: string; score: number };
+  collaborationClarity: { label: string; score: number };
+  evidenceCompleteness: { label: string; score: number };
+  aiAssistanceTransparency: { label: string; score: number };
+  anomalyRisk: { label: string; score: number; flags: Array<{ type: string; severity: string; message: string }> };
+  evidenceSummary: Record<string, number>;
+  limitations: string[];
+} {
+  if (!value || typeof value !== "object") return false;
+  const report = value as { attributionConfidence?: unknown };
+  return Boolean(report.attributionConfidence && typeof report.attributionConfidence === "object");
+}

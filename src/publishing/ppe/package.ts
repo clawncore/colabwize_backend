@@ -231,7 +231,14 @@ export async function buildSubmissionPackage(
 
   const figurePlacement = settings.placement?.figures ?? profile.figurePlacement;
   const tablePlacement = settings.placement?.tables ?? profile.tablePlacement;
-  const targetFormat = settings.targetFormat ?? "docx";
+  const targetFormat = settings.targetFormat ?? profile.targetFormat ?? "docx";
+  const activeProfile: PublisherProfile = {
+    ...profile,
+    figurePlacement,
+    tablePlacement,
+    imageFormat: settings.imageFormat ?? profile.imageFormat,
+    dpi: settings.dpi ?? profile.dpi,
+  };
   const warnings: string[] = [];
   // ColabWize bookkeeping/integrity files (manifest, metadata, audit report,
   // references) are for the author — off by default? No: keep them on unless the
@@ -247,20 +254,20 @@ export async function buildSubmissionPackage(
   // 3. Asset extraction + quality
   const assets = await extractAssets(augmented, deps.extractAssetsOptions);
   const assetById = new Map<string, ExtractedAsset>(assets.map((a) => [a.id, a]));
-  for (const a of assets) findings.push(...checkImageQuality(a, profile));
+  for (const a of assets) findings.push(...checkImageQuality(a, activeProfile));
 
   // 4. Manuscript (with placeholder tokens for non-inline objects)
   const manuscriptLabels: Record<string, string> = {};
   if (figurePlacement !== "inline") {
     for (const e of index.figures)
-      manuscriptLabels[e.internalId] = profile.placeholderStyle("figure", e.displayNumber);
+      manuscriptLabels[e.internalId] = activeProfile.placeholderStyle("figure", e.displayNumber);
   }
   if (tablePlacement !== "inline") {
     for (const e of index.tables)
-      manuscriptLabels[e.internalId] = profile.placeholderStyle("table", e.displayNumber);
+      manuscriptLabels[e.internalId] = activeProfile.placeholderStyle("table", e.displayNumber);
   }
 
-  const manuscript = await renderWithFallback(augmented, deps, targetFormat, profile.cslStyle, {
+  const manuscript = await renderWithFallback(augmented, deps, targetFormat, activeProfile.cslStyle, {
     citeproc: false,
     placeholderLabels: manuscriptLabels,
     warnings,
@@ -270,8 +277,13 @@ export async function buildSubmissionPackage(
     { path: `Manuscript.${manuscript.ext}`, bytes: manuscript.bytes, mime: manuscript.mime },
   ];
 
-  // 5. Figures document
-  if (index.figures.length > 0) {
+  const figureDocument = figurePlacement === "separate-doc" || figurePlacement === "end";
+  const figureFiles = figureDocument || figurePlacement === "separate-folder";
+  const tableDocument =
+    tablePlacement === "separate-doc" || tablePlacement === "end" || tablePlacement === "appendix";
+
+  // 5. Figures document. A separate folder ships each figure file instead.
+  if (figureDocument && index.figures.length > 0) {
     const figBlocks: BlockNode[] = [];
     for (const e of index.figures) {
       const fig = findFigure(augmented, e.internalId);
@@ -288,18 +300,18 @@ export async function buildSubmissionPackage(
       figBlocks.push(para(`Original source: ${asset?.src ?? "n/a"}`));
       figBlocks.push(horizontalRule());
     }
-    const fig = await renderWithFallback(subDoc(augmented, figBlocks), deps, targetFormat, profile.cslStyle, { warnings });
+    const fig = await renderWithFallback(subDoc(augmented, figBlocks), deps, targetFormat, activeProfile.cslStyle, { warnings });
     files.push({ path: `Figures.${fig.ext}`, bytes: fig.bytes, mime: fig.mime });
   }
 
-  // 6. Tables document
-  if (index.tables.length > 0) {
+  // 6. Tables document. Inline tables stay in the manuscript.
+  if (tableDocument && index.tables.length > 0) {
     const tabBlocks: BlockNode[] = [];
     for (const e of index.tables) {
       const tbl = findTable(augmented, e.internalId);
       if (tbl) tabBlocks.push(heading(e.displayNumber), tbl, horizontalRule());
     }
-    const tab = await renderWithFallback(subDoc(augmented, tabBlocks), deps, targetFormat, profile.cslStyle, { warnings });
+    const tab = await renderWithFallback(subDoc(augmented, tabBlocks), deps, targetFormat, activeProfile.cslStyle, { warnings });
     files.push({ path: `Tables.${tab.ext}`, bytes: tab.bytes, mime: tab.mime });
   }
 
@@ -322,7 +334,7 @@ export async function buildSubmissionPackage(
   if (includeAudit) {
     const metadata = {
       ...augmented.metadata,
-      profileId: profile.id,
+      profileId: activeProfile.id,
       generatedAt: new Date().toISOString(),
     };
     files.push({
@@ -336,7 +348,7 @@ export async function buildSubmissionPackage(
   const manifest: PackageManifest = {
     title: augmented.metadata.title,
     generatedAt: new Date().toISOString(),
-    profileId: profile.id,
+    profileId: activeProfile.id,
     figures: index.figures.map((e) => {
       const asset = assetById.get(e.internalId);
       return {
@@ -374,7 +386,7 @@ export async function buildSubmissionPackage(
   }
 
   // 10. Cover letter
-  if (profile.coverPage) {
+  if (activeProfile.coverPage) {
     const authors = augmented.metadata.authors.map((a) => a.name).join(", ");
     const coverBlocks: BlockNode[] = [
       heading("Cover Letter"),
@@ -385,12 +397,12 @@ export async function buildSubmissionPackage(
           : "Please find enclosed our submission.",
       ),
       para(
-        `Prepared for ${profile.label} as a publisher-compliant submission package.`,
+        `Prepared for ${activeProfile.label} as a publisher-compliant submission package.`,
       ),
       para("Sincerely,"),
       para(authors || "The Authors"),
     ];
-    const cover = await renderWithFallback(subDoc(augmented, coverBlocks), deps, "docx", profile.cslStyle, { warnings });
+    const cover = await renderWithFallback(subDoc(augmented, coverBlocks), deps, "docx", activeProfile.cslStyle, { warnings });
     files.push({ path: `CoverLetter.${cover.ext}`, bytes: cover.bytes, mime: cover.mime });
   }
 
@@ -406,8 +418,8 @@ export async function buildSubmissionPackage(
     });
   }
 
-  // 12. Images folder
-  for (const a of assets) {
+  // 12. One file per figure, for journals that do not want figures inside the manuscript.
+  if (figureFiles) for (const a of assets) {
     if (a.bytes && a.ext) {
       files.push({
         path: `Images/${a.id}.${a.ext}`,

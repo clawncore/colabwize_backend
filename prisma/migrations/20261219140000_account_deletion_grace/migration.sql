@@ -1,0 +1,10 @@
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "deletion_requested_at" TIMESTAMP(3);
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "deletion_scheduled_for" TIMESTAMP(3);
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "deletion_restore_digest" TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS "users_deletion_restore_digest_key" ON "users"("deletion_restore_digest");
+CREATE INDEX IF NOT EXISTS "users_deletion_scheduled_for_idx" ON "users"("deletion_scheduled_for");
+ALTER TABLE "deleted_accounts" ADD COLUMN IF NOT EXISTS "reason" TEXT NOT NULL DEFAULT 'deleted';
+ALTER TABLE "deleted_accounts" ADD COLUMN IF NOT EXISTS "billing_customer_id" TEXT;
+ALTER TABLE "deleted_accounts" ADD COLUMN IF NOT EXISTS "payments" JSONB;
+ALTER TABLE "deleted_accounts" ADD COLUMN IF NOT EXISTS "note" TEXT;
+ALTER TABLE "deleted_accounts" ADD COLUMN IF NOT EXISTS "blocked_by" TEXT;

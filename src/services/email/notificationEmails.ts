@@ -840,319 +840,179 @@ export async function sendReferralExpirationReminder(
   return success;
 }
 
-/**
- * Sends a security alert email for unusual login attempts.
- */
-export async function sendUnusualLoginAlertEmail(
-  to: string,
-  fullName: string,
-  ipAddress: string,
-  location: string,
-  device: string,
-  browser: string,
-): Promise<boolean> {
-  const frontendUrl = await SecretsService.getFrontendUrl();
-  const timestamp = new Date().toLocaleString("en-US", {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZoneName: "short",
-  });
+// Account security emails live in their own file.
+export { sendUnusualLoginAlertEmail, sendNewDeviceLoginEmail } from "./securityEmails";
 
-  const locationCard = generateLocationCardHtml(location, ipAddress);
+/* ------------------------------------------------------------------ */
+/* Review completion                                                   */
+/* ------------------------------------------------------------------ */
+
+export interface ReviewCompletedNote {
+  type: string;
+  tag: string | null;
+  quote: string;
+  comment: string | null;
+  replacementText: string | null;
+}
+
+export interface ReviewCompletedSummary {
+  total: number;
+  notes: number;
+  strikeouts: number;
+  replacements: number;
+  highlights: number;
+  stamps: number;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function truncate(value: string, max: number): string {
+  const trimmed = value.trim();
+  return trimmed.length > max ? trimmed.slice(0, max - 1).trimEnd() + "�" : trimmed;
+}
+
+const REVIEW_TYPE_LABELS: Record<string, string> = {
+  note: "Note",
+  strikeout: "Strikeout",
+  replacement: "Suggested replacement",
+  highlight: "Highlight",
+  stamp: "Stamp",
+};
+
+/**
+ * Notifies the document sender that a reviewer has finished and submitted a review.
+ * Includes a preview of the reviewer's marks, a link to the notes/review, and a
+ * link to edit the document. Never includes review link keys or PINs.
+ */
+export async function sendReviewCompletedEmail(params: {
+  to: string;
+  fullName: string | null;
+  reviewerName: string;
+  documentTitle: string;
+  roundNumber: number;
+  submittedAt: Date;
+  summary: ReviewCompletedSummary;
+  notes: ReviewCompletedNote[];
+  closingNote?: string;
+  reviewUrl: string;
+  editUrl: string;
+  proofUrl?: string;
+}): Promise<boolean> {
+  const {
+    to,
+    fullName,
+    reviewerName,
+    documentTitle,
+    roundNumber,
+    submittedAt,
+    summary,
+    notes,
+    closingNote,
+    reviewUrl,
+    editUrl,
+    proofUrl,
+  } = params;
+
+  const reviewer = reviewerName.trim() || "A reviewer";
+  const title = documentTitle.trim() || "your document";
+  const submittedLabel = submittedAt.toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" });
+
+  const summaryRows = [
+    ["Marks", summary.total],
+    ["Notes", summary.notes],
+    ["Strikeouts", summary.strikeouts],
+    ["Suggested replacements", summary.replacements],
+    ["Highlights", summary.highlights],
+    ["Stamps", summary.stamps],
+  ] as const;
+
+  const summaryHtml = summaryRows
+    .map(([label, value]) => `<tr><td style="padding:4px 12px 4px 0;color:#475569;">${label}</td><td style="padding:4px 0;font-weight:600;color:#0f172a;">${value}</td></tr>`)
+    .join("");
+
+  const closingHtml = closingNote?.trim()
+    ? `<div style="margin:16px 0;padding:12px 14px;background:#f8fafc;border-left:3px solid #1e40af;"><p style="margin:0 0 4px;font-weight:600;color:#1e293b;">Note from ${escapeHtml(reviewer)}</p><p style="margin:0;color:#0f172a;white-space:pre-wrap;">${escapeHtml(closingNote.trim().slice(0, 2000))}</p></div>`
+    : "";
+
+  const previewItems = notes.slice(0, 6);
+  const previewHtml = previewItems.length
+    ? `<div style="margin:20px 0;">
+        <h3 style="margin:0 0 10px;font-size:15px;color:#1e293b;">Preview of what ${escapeHtml(reviewer)} added</h3>
+        ${previewItems.map((note) => {
+          const label = REVIEW_TYPE_LABELS[note.type] || note.type;
+          const tag = note.tag ? ` <span style="color:#64748b;">· ${escapeHtml(truncate(note.tag, 40))}</span>` : "";
+          const quote = note.quote ? `<p style="margin:4px 0;color:#475569;font-size:13px;">“${escapeHtml(truncate(note.quote, 160))}”</p>` : "";
+          const comment = note.comment ? `<p style="margin:4px 0;color:#0f172a;font-size:13px;">${escapeHtml(truncate(note.comment, 240))}</p>` : "";
+          const replacement = note.replacementText ? `<p style="margin:4px 0;color:#166534;font-size:13px;">Suggested: ${escapeHtml(truncate(note.replacementText, 200))}</p>` : "";
+          return `<div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+            <p style="margin:0;font-weight:600;color:#1e40af;font-size:13px;">${label}${tag}</p>
+            ${quote}${comment}${replacement}
+          </div>`;
+        }).join("")}
+        ${notes.length > previewItems.length ? `<p style="font-size:13px;color:#64748b;">+${notes.length - previewItems.length} more in the full review.</p>` : ""}
+      </div>`
+    : `<p style="margin:16px 0;color:#475569;">${escapeHtml(reviewer)} finished without leaving any marks.</p>`;
+
+  const proofLine = proofUrl
+    ? `<p style="margin:6px 0;"><a href="${proofUrl}" style="color:#1e40af;">Open the corrected draft</a></p>`
+    : "";
 
   const content = `
-    <!-- Urgency Banner -->
-    <div style="background: linear-gradient(90deg, #d97706 0%, #f59e0b 100%); color: white; padding: 12px 20px; border-radius: 12px; margin-bottom: 24px; text-align: center;">
-      <div style="font-size: 14px; font-weight: 600; letter-spacing: 0.5px;">🔐 LOGIN ATTEMPT</div>
+    <p>Hello ${escapeHtml(fullName || "there")},</p>
+    <p><strong>${escapeHtml(reviewer)}</strong> has finished reviewing <strong>“${escapeHtml(title)}”</strong> (Review round ${roundNumber}) and submitted their review at ${escapeHtml(submittedLabel)}.</p>
+    <p>Open the corrected draft to read the marked manuscript. Accept or reject each change in your own draft when you are ready.</p>
+
+    <div style="background-color:#f1f5f9;padding:16px 20px;border-radius:8px;margin:20px 0;text-align:left;">
+      <h2 style="margin:0 0 8px;color:#1e40af;font-size:16px;">Review summary</h2>
+      <table style="border-collapse:collapse;font-size:14px;">${summaryHtml}</table>
     </div>
 
-    <!-- Greeting -->
-    <p style="color: #1e293b; font-size: 18px; font-weight: 600; margin-bottom: 8px;">Hello ${fullName || "there"},</p>
-    <p style="color: #475569; font-size: 16px; line-height: 1.6; margin-bottom: 24px;">
-      We detected a <strong>failed login attempt</strong> on your ColabWize account. If this was you, please check your credentials.
-    </p>
+    ${closingHtml}
+    ${previewHtml}
 
-    <!-- Location Card -->
-    ${locationCard}
+    <div style="margin:20px 0;">
 
-    <!-- Metadata Block -->
-    <div style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 12px; padding: 20px; margin: 24px 0;">
-      <h3 style="color: #92400e; font-size: 16px; font-weight: 700; margin: 0 0 16px 0; padding-bottom: 12px; border-bottom: 1px solid #fde68a;">📋 Attempt Details</h3>
-
-      <table style="width: 100%; border-collapse: collapse;">
-        <tr>
-          <td style="padding: 10px 0; color: #92400e; font-size: 14px; width: 40%;">📍 Location</td>
-          <td style="padding: 10px 0; color: #78350f; font-size: 14px; font-weight: 500;">${location}</td>
-        </tr>
-        <tr>
-          <td style="padding: 10px 0; color: #92400e; font-size: 14px;">📱 Device</td>
-          <td style="padding: 10px 0; color: #78350f; font-size: 14px; font-weight: 500;">${device}</td>
-        </tr>
-        <tr>
-          <td style="padding: 10px 0; color: #92400e; font-size: 14px;">🖥️ Browser</td>
-          <td style="padding: 10px 0; color: #78350f; font-size: 14px; font-weight: 500;">${browser}</td>
-        </tr>
-        <tr>
-          <td style="padding: 10px 0; color: #92400e; font-size: 14px;">🕒 Time</td>
-          <td style="padding: 10px 0; color: #78350f; font-size: 14px; font-weight: 500;">${timestamp}</td>
-        </tr>
-        <tr>
-          <td style="padding: 10px 0; color: #92400e; font-size: 14px;">🌐 IP Address</td>
-          <td style="padding: 10px 0; color: #78350f; font-size: 14px; font-family: monospace; font-weight: 500;">${ipAddress}</td>
-        </tr>
-      </table>
-    </div>
-
-    <!-- Warning Box -->
-    <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-left: 4px solid #16a34a; border-radius: 8px; padding: 16px; margin: 24px 0;">
-      <p style="color: #166534; font-size: 14px; margin: 0; line-height: 1.5;">
-        <strong>Tip:</strong> If you're having trouble logging in, make sure you're using the correct email and password.
-      </p>
+      <p style="margin:6px 0;"><a href="${editUrl}" style="color:#1e40af;">Open and edit the document</a></p>
+      ${proofLine}
     </div>
   `;
 
   const html = buildEmailHtml({
-    title: "Failed login attempt detected",
-    titleColor: "#d97706",
+    title: "Review complete",
     content,
-    ctaText: "Review Account Security",
-    ctaUrl: `${frontendUrl}/settings/security`,
+    ctaText: "Open review in ColabWize",
+    ctaUrl: reviewUrl,
   });
 
+  const text = [
+    `Hello ${fullName || "there"},`,
+    "",
+    `${reviewer} has finished reviewing "${title}" (Review round ${roundNumber}) and submitted their review at ${submittedLabel}.`,
+    "",
+    `Review summary: ${summary.total} marks (${summary.notes} notes, ${summary.strikeouts} strikeouts, ${summary.replacements} suggested replacements, ${summary.highlights} highlights, ${summary.stamps} stamps).`,
+    closingNote?.trim() ? `\nNote from ${reviewer}:\n${closingNote.trim().slice(0, 2000)}\n` : "",
+    "",
+    `Open review in ColabWize: ${reviewUrl}`,
+    `Open and edit the document: ${editUrl}`,
+    proofUrl ? `Open the corrected draft: ${proofUrl}` : "",
+    "",
+    "ColabWize Team",
+  ].filter(Boolean).join("\n");
+
   const { success } = await sendEmail({
-    from: "SECURITY",
+    from: "NOTIFICATIONS",
     to,
-    subject: "Security alert: failed login attempt on your ColabWize account",
+    subject: `Review complete: ${title} — round ${roundNumber}`,
     html,
-    text: `Hello ${fullName || "there"},
-
-We detected a failed login attempt on your ColabWize account.
-
-Attempt Details:
-- Location: ${location}
-- Device: ${device}
-- Browser: ${browser}
-- Time: ${timestamp}
-- IP Address: ${ipAddress}
-
-If you're having trouble logging in, please check your credentials or reset your password: ${frontendUrl}/settings/security
-
-ColabWize Security Team`,
+    text,
   });
 
   return success;
 }
-
-/**
- * Technical Description:
- * A transactional security alert email that dynamically embeds a static map
- * image corresponding to the geolocation (City, Country) of the login attempt.
- *
- * Core Components:
- * 1. Layout (HTML/CSS):
- *    - Header: Clean branding with logo, timestamp, and subject line
- *    - Body Text: High-urgency message with account name, location, device, date/time
- *    - Primary CTA: High-contrast button ("This wasn't me")
- *
- * 2. Dynamic Map Integration:
- *    - Uses OpenStreetMap static tiles (no API key required)
- *    - Format: https://staticmap.openstreetmap.de/staticmap.php?center={lat},{lng}&zoom=12&size=600x300
- *    - Fallback: Stylized location card when coordinates unavailable
- *
- * 3. Metadata Block:
- *    - Location: City, Region, Country
- *    - Device: Desktop/Mobile/Tablet
- *    - Browser: Chrome/Firefox/etc.
- *    - Time: Exact timestamp with timezone
- *    - IP Address: Client IP
- *
- * UI/UX Goals:
- * - Mobile-First: Map scales cleanly on all devices
- * - High Contrast: "This wasn't me" button stands out for quick action
- * - Urgency: Clear visual hierarchy for security alert
- */
-
-/**
- * Generates a static map URL using OpenStreetMap tiles.
- * No API key required - uses free static tile service.
- */
-function generateStaticMapUrl(location: string): string {
-  // Parse location string (format: "City, Region, Country")
-  const parts = location.split(",").map(p => p.trim());
-
-  if (parts.length < 2 || location === "Unknown") {
-    // Return empty string for fallback visual
-    return "";
-  }
-
-  // For a real implementation, you would:
-  // 1. Use a geocoding service to get lat/lng from location string
-  // 2. Pass coordinates to static map API
-  //
-  // Example with Google Static Maps (requires API key):
-  // `https://maps.googleapis.com/maps/api/staticmap?center=${lat},${lng}&zoom=12&size=600x300&maptype=roadmap&markers=color:red%7C${lat},${lng}`
-  //
-  // Example with Mapbox Static API (requires API key):
-  // `https://api.mapbox.com/styles/v1/mapbox/streets-v12/static/${lng},${lat},12/600x300?access_token=${token}`
-  //
-  // For now, return empty string and use fallback visual
-  return "";
-}
-
-/**
- * Generates a styled location card that looks like a map
- * when static map URL is unavailable.
- */
-function generateLocationCardHtml(location: string, ipAddress: string): string {
-  const parts = location.split(",").map(p => p.trim());
-  const city = parts[0] || "Unknown";
-  const region = parts[1] || "";
-  const country = parts[parts.length - 1] || "";
-
-  return `
-    <div style="background: linear-gradient(135deg, #1e3a5f 0%, #2563eb 100%); border-radius: 16px; padding: 24px; margin: 24px 0; position: relative; overflow: hidden;">
-      <!-- Decorative map pattern -->
-      <div style="position: absolute; top: 0; left: 0; right: 0; bottom: 0; opacity: 0.1; background-image: repeating-linear-gradient(45deg, transparent, transparent 2px, rgba(255,255,255,0.3) 2px, rgba(255,255,255,0.3) 4px);"></div>
-
-      <!-- Location pin icon -->
-      <div style="position: relative; z-index: 1; text-align: center; margin-bottom: 16px;">
-        <div style="display: inline-block; background: #ef4444; width: 40px; height: 40px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); box-shadow: 0 4px 12px rgba(239, 68, 68, 0.4);">
-          <div style="width: 16px; height: 16px; background: white; border-radius: 50%; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);"></div>
-        </div>
-      </div>
-
-      <!-- Location text -->
-      <div style="position: relative; z-index: 1; text-align: center;">
-        <div style="color: white; font-size: 20px; font-weight: 700; margin-bottom: 4px;">${city}</div>
-        <div style="color: rgba(255,255,255,0.8); font-size: 14px;">${region ? region + ", " : ""}${country}</div>
-      </div>
-
-      <!-- Coordinates hint -->
-      <div style="position: relative; z-index: 1; text-align: center; margin-top: 12px;">
-        <div style="color: rgba(255,255,255,0.6); font-size: 12px; font-family: monospace;">📍 Login Location</div>
-      </div>
-    </div>
-  `;
-}
-
-/**
- * Sends a new device login notification email.
- */
-export async function sendNewDeviceLoginEmail(
-  to: string,
-  fullName: string,
-  ipAddress: string,
-  location: string,
-  device: string,
-  browser: string,
-): Promise<boolean> {
-  const frontendUrl = await SecretsService.getFrontendUrl();
-  const timestamp = new Date().toLocaleString("en-US", {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZoneName: "short",
-  });
-
-  const mapUrl = generateStaticMapUrl(location);
-  const showStaticMap = mapUrl !== "";
-  const locationCard = generateLocationCardHtml(location, ipAddress);
-
-  const content = `
-    <!-- Urgency Banner -->
-    <div style="background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%); color: white; padding: 12px 20px; border-radius: 12px; margin-bottom: 24px; text-align: center;">
-      <div style="font-size: 14px; font-weight: 600; letter-spacing: 0.5px;">⚠️ SECURITY ALERT</div>
-    </div>
-
-    <!-- Greeting -->
-    <p style="color: #1e293b; font-size: 18px; font-weight: 600; margin-bottom: 8px;">Hello ${fullName || "there"},</p>
-    <p style="color: #475569; font-size: 16px; line-height: 1.6; margin-bottom: 24px;">
-      We detected a <strong>new login</strong> to your ColabWize account. If this was you, no action is needed.
-    </p>
-
-    <!-- Static Map or Location Card -->
-    ${showStaticMap
-      ? `<div style="margin: 24px 0; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
-          <img src="${mapUrl}" alt="Login Location Map" style="width: 100%; height: auto; display: block;" />
-        </div>`
-      : locationCard
-    }
-
-    <!-- Metadata Block -->
-    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; margin: 24px 0;">
-      <h3 style="color: #1e293b; font-size: 16px; font-weight: 700; margin: 0 0 16px 0; padding-bottom: 12px; border-bottom: 1px solid #e2e8f0;">📋 Login Details</h3>
-
-      <table style="width: 100%; border-collapse: collapse;">
-        <tr>
-          <td style="padding: 10px 0; color: #64748b; font-size: 14px; width: 40%;">📍 Location</td>
-          <td style="padding: 10px 0; color: #1e293b; font-size: 14px; font-weight: 500;">${location}</td>
-        </tr>
-        <tr>
-          <td style="padding: 10px 0; color: #64748b; font-size: 14px;">📱 Device</td>
-          <td style="padding: 10px 0; color: #1e293b; font-size: 14px; font-weight: 500;">${device}</td>
-        </tr>
-        <tr>
-          <td style="padding: 10px 0; color: #64748b; font-size: 14px;">🖥️ Browser</td>
-          <td style="padding: 10px 0; color: #1e293b; font-size: 14px; font-weight: 500;">${browser}</td>
-        </tr>
-        <tr>
-          <td style="padding: 10px 0; color: #64748b; font-size: 14px;">🕒 Time</td>
-          <td style="padding: 10px 0; color: #1e293b; font-size: 14px; font-weight: 500;">${timestamp}</td>
-        </tr>
-        <tr>
-          <td style="padding: 10px 0; color: #64748b; font-size: 14px;">🌐 IP Address</td>
-          <td style="padding: 10px 0; color: #1e293b; font-size: 14px; font-family: monospace; font-weight: 500;">${ipAddress}</td>
-        </tr>
-      </table>
-    </div>
-
-    <!-- Warning Box -->
-    <div style="background: #fef2f2; border: 1px solid #fecaca; border-left: 4px solid #dc2626; border-radius: 8px; padding: 16px; margin: 24px 0;">
-      <p style="color: #991b1b; font-size: 14px; margin: 0; line-height: 1.5;">
-        <strong>Didn't recognize this login?</strong> Click the button below to review your active sessions and secure your account.
-      </p>
-    </div>
-
-    <!-- Spacer for CTA -->
-    <div style="height: 16px;"></div>
-  `;
-
-  const html = buildEmailHtml({
-    title: `Security alert: login near ${location !== "Unknown" ? location.split(",")[0] : "your account"}`,
-    titleColor: "#dc2626",
-    content,
-    ctaText: "This wasn't me — Secure Account",
-    ctaUrl: `${frontendUrl}/settings/security`,
-  });
-
-  const { success } = await sendEmail({
-    from: "SECURITY",
-    to,
-    subject: `Security alert: new login near ${location !== "Unknown" ? location.split(",")[0] : "your account"}`,
-    html,
-    text: `Hello ${fullName || "there"},
-
-We detected a new login to your ColabWize account.
-
-Login Details:
-- Location: ${location}
-- Device: ${device}
-- Browser: ${browser}
-- Time: ${timestamp}
-- IP Address: ${ipAddress}
-
-If this wasn't you, please secure your account immediately: ${frontendUrl}/settings/security
-
-ColabWize Security Team`,
-  });
-
-  return success;
-}
-

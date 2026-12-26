@@ -1,8 +1,27 @@
 import express from "express";
 import logger from "../../monitoring/logger";
 import { GET, POST, PUT, DELETE } from "./route";
+import { prisma } from "../../lib/prisma";
 
 const router: express.Router = express.Router();
+
+router.get("/:templateId", async (req, res) => {
+  try {
+    const userId = (req as any).user?.id;
+    if (!userId) return res.status(401).json({ success: false, message: "Authentication required" });
+    const template = await prisma.documentTemplate.findFirst({
+      where: { id: String(req.params.templateId), OR: [
+        { is_public: true }, { user_id: userId },
+        { workspace: { members: { some: { user_id: userId } } } },
+      ] },
+    });
+    if (!template) return res.status(404).json({ success: false, message: "Template not found" });
+    return res.json({ success: true, template });
+  } catch (error) {
+    logger.error("Failed to load template", { error });
+    return res.status(500).json({ success: false, message: "Could not load template" });
+  }
+});
 
 // Get templates (with optional type filter)
 router.get("/", async (req, res) => {

@@ -2,12 +2,17 @@ import axios from "axios";
 import logger from "../monitoring/logger";
 import { AcademicPaper } from "./semanticScholarService";
 import { SecretsService } from "./secrets-service";
+import { normalizeDoi } from "./paperSearch/doi";
 
 export class IEEEService {
     /**
      * Search for papers using IEEE Xplore
      */
-    static async searchPapers(query: string, limit: number = 5): Promise<AcademicPaper[]> {
+    static async searchPapers(
+        query: string,
+        limit: number = 5,
+        options?: { yearFrom?: number; yearTo?: number },
+    ): Promise<AcademicPaper[]> {
         try {
             const apiKey = await SecretsService.getSecret("IEEE_API_KEY");
             if (!apiKey) return [];
@@ -17,9 +22,11 @@ export class IEEEService {
                     querytext: query,
                     max_records: limit,
                     apikey: apiKey,
-                    format: "json"
+                    format: "json",
+                    ...(options?.yearFrom ? { start_year: options.yearFrom } : {}),
+                    ...(options?.yearTo ? { end_year: options.yearTo } : {}),
                 },
-                timeout: 10000,
+                timeout: 8000,
             });
 
             if (!response.data || !response.data.articles) {
@@ -35,17 +42,22 @@ export class IEEEService {
     }
 
     private static mapToAcademicPaper(article: any): AcademicPaper {
-        const authors = article.authors?.authors?.map((a: any) => a.full_name) || [];
+        const authors = article.authors?.authors?.map((author: { full_name?: string }) => author.full_name).filter(Boolean) || [];
+        const doi = normalizeDoi(article.doi) ?? undefined;
+        const access = String(article.access_type || "");
 
         return {
-            id: article.article_number || article.doi,
-            title: article.title,
-            authors: authors.slice(0, 5),
-            year: parseInt(article.publication_year) || new Date().getFullYear(),
+            id: article.article_number || doi || article.title,
+            title: article.title || "Untitled",
+            authors: authors.slice(0, 25),
+            year: parseInt(article.publication_year, 10) || 0,
             abstract: article.abstract,
-            url: article.html_url || article.pdf_url,
+            url: article.html_url || article.pdf_url || (doi ? `https://doi.org/${doi}` : ""),
             citationCount: article.citing_paper_count || 0,
             venue: article.publication_title,
+            doi,
+            openAccess: access.toUpperCase().includes("OPEN"),
+            peerReviewed: true,
             source: "ieee"
         };
     }

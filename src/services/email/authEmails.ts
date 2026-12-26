@@ -10,27 +10,367 @@ export async function sendOTPEmail(
   otp: string,
   fullName: string = "",
 ): Promise<boolean> {
+  const firstName = (fullName || "").trim().split(/\s+/)[0] || "there";
+  const frontendUrl = await SecretsService.getFrontendUrl();
+  // Origin for OTP-Token (no path/trailing slash) — helps future mail clients
+  let origin = "https://colabwize.com";
+  try {
+    origin = new URL(frontendUrl || origin).origin;
+  } catch {
+    /* keep default */
+  }
+
+  // IMPORTANT for Gmail "Copy code":
+  // - One contiguous digit string (no spaces/hyphens in the text node)
+  // - Clear "verification code is …" wording in both text + HTML
+  // - Visual spacing via CSS letter-spacing only
   const content = `
-    <p>Hello ${fullName || "there"},</p>
-    <p>Thank you for signing up with ColabWize. You're one step closer to protecting your academic work. Please use the following code to verify your account:</p>
-    <div style="background-color: #f1f5f9; padding: 20px; border-radius: 8px; margin: 30px 0; text-align: center;">
-      <p style="font-size: 32px; font-weight: bold; color: #1e40af; letter-spacing: 4px; margin: 0;">${otp}</p>
-      <p style="color: #666666; font-size: 14px; margin-top: 10px;">This code will expire in 10 minutes</p>
+    <div style="text-align: center; margin: 0 0 24px 0;">
+      <div style="display: inline-block; width: 56px; height: 56px; line-height: 56px; border-radius: 50%; background: #eff6ff; border: 2px solid #bfdbfe; color: #1d4ed8; font-size: 28px; font-weight: 700;">✓</div>
     </div>
-    <p style="font-size: 14px;">If you did not request this code, please disregard this email. Your academic integrity is important to us.</p>
+
+    <p style="margin: 0 0 12px 0; font-size: 16px; color: #334155;">Hi ${firstName},</p>
+    <p style="margin: 0 0 20px 0; font-size: 16px; color: #475569; line-height: 1.6;">
+      Please verify your email address to finish creating your ColabWize account.
+    </p>
+
+    <p style="margin: 0 0 8px 0; font-size: 14px; color: #64748b; text-align: center;">
+      Your verification code is
+    </p>
+    <p style="margin: 0 0 8px 0; font-size: 40px; font-weight: 800; letter-spacing: 0.4em; text-indent: 0.4em; color: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; text-align: center; user-select: all; -webkit-user-select: all;">
+      ${otp}
+    </p>
+    <p style="margin: 0 0 28px 0; font-size: 13px; color: #94a3b8; text-align: center; line-height: 1.5;">
+      This code expires in 10 minutes. Do not share it with anyone.
+    </p>
+
+    <p style="margin: 0; font-size: 13px; color: #94a3b8; line-height: 1.5;">
+      If you didn&apos;t create a ColabWize account, you can safely ignore this email.
+    </p>
   `;
 
   const html = buildEmailHtml({
-    title: "Verify Your Account",
+    title: "Please verify your email address",
     content,
+    recipientEmail: to,
   });
+
+  const text = [
+    `Hi ${firstName},`,
+    ``,
+    `Please verify your email address to finish creating your ColabWize account.`,
+    ``,
+    `Your verification code is ${otp}`,
+    ``,
+    `This code expires in 10 minutes. Do not share it with anyone.`,
+    ``,
+    `If you didn't create a ColabWize account, you can safely ignore this email.`,
+    ``,
+    `— ColabWize`,
+  ].join("\n");
 
   const { success } = await sendEmail({
     from: "VERIFY",
     to,
-    subject: "Your verification code for ColabWize",
+    subject: "Please verify your email address",
     html,
-    text: `Hello ${fullName || "there"},\n\nYour verification code is: ${otp}\n\nThis code will expire in 10 minutes.\n\nColabWize Team`,
+    text,
+    headers: {
+      // IETF draft — harmless today; ready when clients adopt it
+      "OTP-Token": `"${otp}"; origin="${origin}"`,
+    },
+  });
+
+  return success;
+}
+
+/**
+ * Sends an OTP for institutional / student email verification.
+ */
+export async function sendAcademicEmailOTP(
+  to: string,
+  otp: string,
+  institutionName: string = "",
+): Promise<boolean> {
+  const school = (institutionName || "your school").trim();
+  const frontendUrl = await SecretsService.getFrontendUrl();
+  let origin = "https://colabwize.com";
+  try {
+    origin = new URL(frontendUrl || origin).origin;
+  } catch {
+    /* keep default */
+  }
+
+  const content = `
+    <div style="text-align: center; margin: 0 0 24px 0;">
+      <div style="display: inline-block; width: 56px; height: 56px; line-height: 56px; border-radius: 50%; background: #eff6ff; border: 2px solid #bfdbfe; color: #1d4ed8; font-size: 28px; font-weight: 700;">✓</div>
+    </div>
+
+    <p style="margin: 0 0 12px 0; font-size: 16px; color: #334155;">Hi there,</p>
+    <p style="margin: 0 0 20px 0; font-size: 16px; color: #475569; line-height: 1.6;">
+      Use this code to verify your school email for <strong>${school}</strong> on ColabWize.
+    </p>
+
+    <p style="margin: 0 0 8px 0; font-size: 14px; color: #64748b; text-align: center;">
+      Your verification code is
+    </p>
+    <p style="margin: 0 0 8px 0; font-size: 40px; font-weight: 800; letter-spacing: 0.4em; text-indent: 0.4em; color: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; text-align: center; user-select: all; -webkit-user-select: all;">
+      ${otp}
+    </p>
+    <p style="margin: 0 0 28px 0; font-size: 13px; color: #94a3b8; text-align: center; line-height: 1.5;">
+      This code expires in 10 minutes. Do not share it with anyone.
+    </p>
+
+    <p style="margin: 0; font-size: 13px; color: #94a3b8; line-height: 1.5;">
+      If you didn&apos;t request student verification on ColabWize, you can safely ignore this email.
+    </p>
+  `;
+
+  const html = buildEmailHtml({
+    title: "Verify your school email",
+    content,
+    recipientEmail: to,
+  });
+
+  const text = [
+    `Hi there,`,
+    ``,
+    `Use this code to verify your school email for ${school} on ColabWize.`,
+    ``,
+    `Your verification code is ${otp}`,
+    ``,
+    `This code expires in 10 minutes. Do not share it with anyone.`,
+    ``,
+    `If you didn't request student verification on ColabWize, you can safely ignore this email.`,
+    ``,
+    `— ColabWize`,
+  ].join("\n");
+
+  const { success } = await sendEmail({
+    from: "VERIFY",
+    to,
+    subject: "Your ColabWize school email verification code",
+    html,
+    text,
+    headers: {
+      "OTP-Token": `"${otp}"; origin="${origin}"`,
+    },
+  });
+
+  return success;
+}
+
+/**
+ * Sent when an admin approves a student's enrollment document.
+ */
+export async function sendStudentVerificationApprovedEmail(
+  to: string,
+  fullName: string = "",
+  institutionName: string = "",
+): Promise<boolean> {
+  const firstName = (fullName || "").trim().split(/\s+/)[0] || "there";
+  const school = (institutionName || "your school").trim();
+  const frontendUrl = await SecretsService.getFrontendUrl();
+
+  const content = `
+    <div style="text-align: center; margin: 0 0 24px 0;">
+      <div style="display: inline-block; width: 56px; height: 56px; line-height: 56px; border-radius: 50%; background: #ecfdf5; border: 2px solid #a7f3d0; color: #047857; font-size: 28px; font-weight: 700;">✓</div>
+    </div>
+
+    <p style="margin: 0 0 12px 0; font-size: 16px; color: #334155;">Hi ${firstName},</p>
+    <p style="margin: 0 0 16px 0; font-size: 16px; color: #475569; line-height: 1.6;">
+      Congratulations — your student ID has been successfully verified for
+      <strong>${school}</strong>.
+    </p>
+    <p style="margin: 0 0 16px 0; font-size: 16px; color: #475569; line-height: 1.6;">
+      You&apos;re now eligible for student benefits on ColabWize. We&apos;ll keep building
+      more for verified students, and your account is ready for them as they roll out.
+    </p>
+    <p style="margin: 0; font-size: 14px; color: #64748b; line-height: 1.6;">
+      You can check your verification status anytime in Settings → Account.
+    </p>
+  `;
+
+  const html = buildEmailHtml({
+    title: "Your student ID is verified",
+    content,
+    ctaText: "Open your account",
+    ctaUrl: `${frontendUrl}/settings/account`,
+    recipientEmail: to,
+  });
+
+  const text = [
+    `Hi ${firstName},`,
+    ``,
+    `Congratulations — your student ID has been successfully verified for ${school}.`,
+    ``,
+    `You're now eligible for student benefits on ColabWize. We'll keep building more for verified students, and your account is ready for them as they roll out.`,
+    ``,
+    `Check your status anytime: ${frontendUrl}/settings/account`,
+    ``,
+    `— ColabWize`,
+  ].join("\n");
+
+  const { success } = await sendEmail({
+    from: "VERIFY",
+    to,
+    subject: "Congratulations — your student ID is verified",
+    html,
+    text,
+  });
+
+  return success;
+}
+
+export async function sendResearcherVerificationApprovedEmail(
+  to: string,
+  fullName: string = "",
+): Promise<boolean> {
+  const firstName = (fullName || "").trim().split(/\s+/)[0] || "there";
+  const frontendUrl = await SecretsService.getFrontendUrl();
+  const content = `
+    <p style="margin: 0 0 12px 0; font-size: 16px; color: #334155;">Hi ${firstName},</p>
+    <p style="margin: 0 0 16px 0; font-size: 16px; color: #475569; line-height: 1.6;">
+      Your researcher check is complete. ORCID and the latest paper you sent have been accepted.
+    </p>
+    <p style="margin: 0; font-size: 14px; color: #64748b; line-height: 1.6;">
+      You can see the status anytime in Settings → Account.
+    </p>
+  `;
+  const html = buildEmailHtml({
+    title: "Your researcher check is complete",
+    content,
+    ctaText: "Open your account",
+    ctaUrl: `${frontendUrl}/settings/account`,
+    recipientEmail: to,
+  });
+  const text = [
+    `Hi ${firstName},`,
+    ``,
+    `Your researcher check is complete. ORCID and the latest paper you sent have been accepted.`,
+    ``,
+    `${frontendUrl}/settings/account`,
+  ].join("\n");
+  const { success } = await sendEmail({
+    from: "VERIFY",
+    to,
+    subject: "Your researcher check is complete",
+    html,
+    text,
+  });
+  return success;
+}
+
+export async function sendResearcherVerificationRejectedEmail(
+  to: string,
+  fullName: string = "",
+  reasons: string[] = [],
+): Promise<boolean> {
+  const firstName = (fullName || "").trim().split(/\s+/)[0] || "there";
+  const frontendUrl = await SecretsService.getFrontendUrl();
+  const list = reasons.filter(Boolean);
+  const reasonHtml = list.length
+    ? `<p style="margin: 0 0 8px 0; font-size: 16px; color: #475569;">Here's why:</p><ul style="margin: 0 0 16px 20px; color: #475569;">${list.map((reason) => `<li>${reason}</li>`).join("")}</ul>`
+    : "";
+  const content = `
+    <p style="margin: 0 0 12px 0; font-size: 16px; color: #334155;">Hi ${firstName},</p>
+    <p style="margin: 0 0 16px 0; font-size: 16px; color: #475569; line-height: 1.6;">
+      We couldn't confirm the researcher submission. You can send ORCID and the paper again from onboarding or Settings.
+    </p>
+    ${reasonHtml}
+  `;
+  const html = buildEmailHtml({
+    title: "Researcher check needs another look",
+    content,
+    ctaText: "Open your account",
+    ctaUrl: `${frontendUrl}/settings/account`,
+    recipientEmail: to,
+  });
+  const text = [
+    `Hi ${firstName},`,
+    ``,
+    `We couldn't confirm the researcher submission.`,
+    list.length ? `Here's why:\n${list.map((reason) => `- ${reason}`).join("\n")}` : "",
+  ].filter(Boolean).join("\n");
+  const { success } = await sendEmail({
+    from: "VERIFY",
+    to,
+    subject: "Researcher check needs another look",
+    html,
+    text,
+  });
+  return success;
+}
+
+/**
+ * Sent when an admin rejects a student's enrollment document.
+ */
+export async function sendStudentVerificationRejectedEmail(
+  to: string,
+  fullName: string = "",
+  institutionName: string = "",
+  reasons: string[] = [],
+): Promise<boolean> {
+  const firstName = (fullName || "").trim().split(/\s+/)[0] || "there";
+  const school = (institutionName || "your school").trim();
+  const frontendUrl = await SecretsService.getFrontendUrl();
+  const reasonLines =
+    reasons.length > 0
+      ? reasons
+      : [
+          "Please upload a clearer student ID or enrollment letter that shows your name, school, and a current enrollment date.",
+        ];
+  const reasonHtml = reasonLines
+    .map(
+      (reason) =>
+        `<li style="margin: 0 0 6px 0; font-size: 15px; color: #475569; line-height: 1.5;">${reason}</li>`,
+    )
+    .join("");
+
+  const content = `
+    <p style="margin: 0 0 12px 0; font-size: 16px; color: #334155;">Hi ${firstName},</p>
+    <p style="margin: 0 0 16px 0; font-size: 16px; color: #475569; line-height: 1.6;">
+      We reviewed the enrollment document you submitted for <strong>${school}</strong>,
+      and we couldn&apos;t approve it this time.
+    </p>
+    <p style="margin: 0 0 8px 0; font-size: 15px; color: #334155; font-weight: 600;">
+      Here’s why:
+    </p>
+    <ul style="margin: 0 0 16px 0; padding-left: 20px;">
+      ${reasonHtml}
+    </ul>
+    <p style="margin: 0; font-size: 15px; color: #475569; line-height: 1.6;">
+      You can upload a new document from Settings → Account.
+    </p>
+  `;
+
+  const html = buildEmailHtml({
+    title: "We couldn’t verify your student ID",
+    content,
+    ctaText: "Try again in Settings",
+    ctaUrl: `${frontendUrl}/settings/account`,
+    recipientEmail: to,
+  });
+
+  const text = [
+    `Hi ${firstName},`,
+    ``,
+    `We reviewed the enrollment document you submitted for ${school}, and we couldn't approve it this time.`,
+    ``,
+    `Here's why:`,
+    ...reasonLines.map((reason) => `- ${reason}`),
+    ``,
+    `Try again here: ${frontendUrl}/settings/account`,
+    ``,
+    `— ColabWize`,
+  ].join("\n");
+
+  const { success } = await sendEmail({
+    from: "VERIFY",
+    to,
+    subject: "Update on your ColabWize student verification",
+    html,
+    text,
   });
 
   return success;

@@ -2,8 +2,7 @@ import express from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import logger from "../../monitoring/logger";
 import { initializePrisma } from "../../lib/prisma-async";
-import { RealTimeAuthorshipTrackingService } from "../../services/realTimeAuthorshipTrackingService";
-import { BillingGateway, BillingError } from "../../billing/BillingGateway";
+import { AuthorshipConfidenceService } from "../../services/authorshipConfidenceService";
 
 const router = express.Router();
 
@@ -97,42 +96,19 @@ router.post("/analyze/:projectId", async (req, res) => {
             return res.status(401).json({ success: false, message: "Unauthorized" });
         }
 
-        // Run through the single billing pipeline (hold → execute →
-        // confirm/release), consuming one unit of 'certificate' quota.
-        let responseData;
-        try {
-            const report = await BillingGateway.withFeature(
-                userId,
-                "certificate",
-                undefined,
-                () => RealTimeAuthorshipTrackingService.generateAuthenticityReport(projectId, userId),
-            );
+        const report = await AuthorshipConfidenceService.evaluate(projectId, userId);
 
-            // Map to Frontend Expected Format (WritingDNAReport)
-            responseData = {
-                humanAuthenticityScore: report.authenticityScore,
-                averageTypingSpeed: report.detailedMetrics.typingPatterns.typingSpeed,
-                thinkPauseRatio: 0, // Placeholder as backend calc might differ
-                errorCorrectionFrequency: report.detailedMetrics.typingPatterns.backspaceRate, // Proxy
-                revisionPatternComplexity: report.detailedMetrics.typingPatterns.editingDepth, // Proxy
-                writingRhythmScore: report.writingPatternConsistency,
-                isConsistentWithHumanWriting: report.authenticityScore > 50
-            };
-        } catch (billingError: any) {
-            if (billingError instanceof BillingError) {
-                const status = billingError.code === "INSUFFICIENT_CREDITS" ? 402 : 403;
-                return res.status(status).json({
-                    success: false,
-                    message: billingError.message,
-                    code: billingError.code,
-                
-        ...billingError.data,
-    });
-            }
-            throw billingError;
-        }
-
-        res.json(responseData);
+        res.json({
+            retired: true,
+            humanAuthenticityScore: null,
+            averageTypingSpeed: 0,
+            thinkPauseRatio: 0,
+            errorCorrectionFrequency: 0,
+            revisionPatternComplexity: 0,
+            writingRhythmScore: 0,
+            isConsistentWithHumanWriting: false,
+            overallReliability: report.overallReliability,
+        });
 
     } catch (error: any) {
         logger.error("Error analyzing patterns", { error: error.message, stack: error.stack });
@@ -155,15 +131,12 @@ router.get("/patterns/:projectId", async (req, res) => {
         // Or maybe this is the detail view. 
         // For now, let's allow it without consumption if it's just data retrieval.
 
-        const patterns = await RealTimeAuthorshipTrackingService.calculateWritingPatterns(projectId, userId);
-
-        // Map to expected format if needed, or return as is.
-        // Frontend expects: typingSpeedVariations (array), etc.
-        // Backend returns: typingSpeed (number), etc.
-        // We'll return what we have, frontend might need adjustment if it strictly requires arrays.
-        // But the main 404 block is likely the POST /analyze.
-
-        res.json(patterns);
+        const patterns = await AuthorshipConfidenceService.evaluate(projectId, userId);
+        res.json({
+            observed: patterns.observed,
+            attribution: patterns.attributionConfidence,
+            anomalyRisk: patterns.anomalyRisk,
+        });
 
     } catch (error: any) {
         logger.error("Error getting patterns", { error: error.message });

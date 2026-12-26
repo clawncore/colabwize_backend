@@ -334,4 +334,29 @@ export class MendeleyService {
             throw error;
         }
     }
+
+    /**
+     * Attach a compiled file to an existing Mendeley document.
+     */
+    static async uploadFile(
+        userId: string,
+        documentId: string,
+        fileName: string,
+        mimeType: string,
+        buffer: Buffer,
+    ): Promise<void> {
+        const accessToken = await this.getValidToken(userId);
+        const form = new FormData();
+        form.append("file", new Blob([new Uint8Array(buffer)], { type: mimeType }), fileName);
+        form.append("document_id", documentId);
+        const headers: Record<string, string> = {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: "application/json",
+        };
+        if (MENDELEY_API_KEY) headers["X-ELS-APIKey"] = MENDELEY_API_KEY;
+        await axios.post("https://api.mendeley.com/files", form, {
+            headers,
+            timeout: 60000,
+        });
+    }
 }

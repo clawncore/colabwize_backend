@@ -68,13 +68,12 @@
 - Opt out of marketing emails
 
 ## Security Features
-- TLS 1.3 encryption in transit
-- AES-256 encryption at rest
-- SOC 2 Type II compliance
-- Quarterly third-party penetration testing
-- 24/7 security monitoring
-- Role-based access control
-- Automated backup and disaster recovery
+- Authentication and session management
+- Workspace membership roles and access controls
+- Optional two-factor authentication
+- Security and login event logging
+- Google reCAPTCHA may be used on authentication pages
+- Do not claim a certification, specific encryption standard, fixed uptime, or a specific testing/monitoring schedule unless independently confirmed for production
 
 ## Session Management
 - Sessions auto-refresh when within 5 minutes of expiry

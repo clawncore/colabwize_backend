@@ -3,6 +3,7 @@ import logger from "../monitoring/logger";
 
 /**
  * Survey Service for User Onboarding
+ * research_areas, has_published, last_published_on, and willing_to_publish are stored on user_surveys.
  */
 export class SurveyService {
   /**
@@ -14,6 +15,10 @@ export class SurveyService {
       role: string;
       institution?: string;
       fieldOfStudy?: string;
+      researchAreas?: string[];
+      hasPublished?: boolean;
+      lastPublishedOn?: string;
+      willingToPublish?: boolean;
       primaryUseCase?: string;
       heardAboutPlatform?: string;
       userGoal?: string;
@@ -30,7 +35,36 @@ export class SurveyService {
       });
 
       if (existingSurvey) {
-        // If already completed, return success so user can proceed to dashboard
+        // Keep institution / field fresh for fees & personalization
+        await prisma.userSurvey.update({
+          where: { user_id: userId },
+          data: {
+            role: surveyData.role || existingSurvey.role,
+            institution:
+              surveyData.institution ?? existingSurvey.institution,
+            field_of_study:
+              surveyData.fieldOfStudy ?? existingSurvey.field_of_study,
+            research_areas:
+              surveyData.researchAreas ?? existingSurvey.research_areas,
+            has_published:
+              surveyData.hasPublished ?? existingSurvey.has_published,
+            last_published_on:
+              surveyData.lastPublishedOn
+                ? new Date(surveyData.lastPublishedOn)
+                : surveyData.hasPublished === false
+                  ? null
+                  : existingSurvey.last_published_on,
+            willing_to_publish:
+              surveyData.willingToPublish ?? existingSurvey.willing_to_publish,
+            primary_use_case:
+              surveyData.primaryUseCase ?? existingSurvey.primary_use_case,
+            heard_about_platform:
+              surveyData.heardAboutPlatform ??
+              existingSurvey.heard_about_platform,
+            user_goal: surveyData.userGoal ?? existingSurvey.user_goal,
+            main_job: surveyData.mainJob ?? existingSurvey.main_job,
+          },
+        });
         return {
           success: true,
           message: "Survey already completed",
@@ -44,6 +78,12 @@ export class SurveyService {
           role: surveyData.role,
           institution: surveyData.institution,
           field_of_study: surveyData.fieldOfStudy,
+          research_areas: surveyData.researchAreas ?? [],
+          has_published: surveyData.hasPublished,
+          last_published_on: surveyData.lastPublishedOn
+            ? new Date(surveyData.lastPublishedOn)
+            : undefined,
+          willing_to_publish: surveyData.willingToPublish,
           primary_use_case: surveyData.primaryUseCase,
           heard_about_platform: surveyData.heardAboutPlatform,
           user_goal: surveyData.userGoal,
@@ -104,6 +144,36 @@ export class SurveyService {
         { name: "Plan", value: user?.plan || "Free", inline: true },
         { name: "Role", value: surveyData.role || "N/A", inline: true },
         {
+          name: "Research areas",
+          value: surveyData.researchAreas?.join(", ") || "N/A",
+          inline: false,
+        },
+        {
+          name: "Published a paper",
+          value:
+            surveyData.hasPublished === true
+              ? "Yes"
+              : surveyData.hasPublished === false
+                ? "No"
+                : "N/A",
+          inline: true,
+        },
+        {
+          name: "Last published",
+          value: surveyData.lastPublishedOn || "N/A",
+          inline: true,
+        },
+        {
+          name: "Willing to publish",
+          value:
+            surveyData.willingToPublish === true
+              ? "Yes"
+              : surveyData.willingToPublish === false
+                ? "No"
+                : "N/A",
+          inline: true,
+        },
+        {
           name: "Heard About",
           value: surveyData.heardAboutPlatform || "N/A",
           inline: true,
@@ -119,6 +189,52 @@ export class SurveyService {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ embeds: [embed] }),
     });
+  }
+
+  /**
+   * Silent preference upsert — institution / field for pricing & feel later.
+   * Does not flip survey_completed by itself.
+   */
+  static async upsertPreferences(
+    userId: string,
+    prefs: {
+      institution?: string;
+      fieldOfStudy?: string;
+      role?: string;
+    },
+  ): Promise<{ success: boolean; message: string }> {
+    try {
+      const existing = await prisma.userSurvey.findUnique({
+        where: { user_id: userId },
+      });
+
+      if (existing) {
+        await prisma.userSurvey.update({
+          where: { user_id: userId },
+          data: {
+            institution: prefs.institution ?? existing.institution,
+            field_of_study: prefs.fieldOfStudy ?? existing.field_of_study,
+            role: prefs.role ?? existing.role,
+          },
+        });
+      } else if (prefs.role) {
+        await prisma.userSurvey.create({
+          data: {
+            user_id: userId,
+            role: prefs.role,
+            institution: prefs.institution,
+            field_of_study: prefs.fieldOfStudy,
+          },
+        });
+      } else {
+        return { success: false, message: "Role required for first save" };
+      }
+
+      return { success: true, message: "Preferences saved" };
+    } catch (error) {
+      logger.error("Preference upsert failed", { error, userId });
+      return { success: false, message: "Failed to save preferences" };
+    }
   }
 
   /**

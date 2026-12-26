@@ -42,13 +42,18 @@ export interface UnifiedAuditReport {
     timestamp: Date;
     citations: any[];
     bibliography: any[];
+    /**
+     * Full pipeline AuditReport — same shape as SSE `/api/audit/progress`
+     * completion payload. Prefer this over reconstructing from `pipeline` counts.
+     */
+    pipelineReport: AuditReport;
     pipeline: {
         totalCitations: number;
         verified: number;
         unverified: number;
         flagged: number;
         duplicates: number;
-        score: number;
+        score: number | null;
     };
     forensic: {
         riskLevel: "low" | "medium" | "high";
@@ -141,13 +146,14 @@ export async function runUnifiedAudit(options: UnifiedAuditOptions): Promise<Uni
             await stage.execute(job, context);
         } catch (error: unknown) {
             const message = error instanceof Error ? error.message : "Unknown stage error";
+            if (job.report) job.report.partial = true;
             errors.push(`Pipeline stage "${stage.name}" failed: ${message}`);
             // Continue with remaining stages — partial results are still useful
         }
     }
 
     // Mark job completed even if some stages errored
-    job.status = errors.length > 0 ? "COMPLETED" : "COMPLETED";
+    job.status = "COMPLETED";
     job.completedAt = new Date().toISOString();
 
     // --- 2. Run forensic analysis -----------------------------------------
@@ -229,7 +235,11 @@ export async function runUnifiedAudit(options: UnifiedAuditOptions): Promise<Uni
     const unverified = (report.verificationResults as any[])?.filter((r: any) => r.status === "VERIFICATION_FAILED").length ?? 0;
     const flagged = (report.flags?.length ?? 0) + forensicPatterns.length;
     const duplicates = report.summary.duplicatesDetected ?? 0;
-    const score = report.summary.complianceScore ?? report.integrityIndex ?? 100;
+    const score = report.partial ? null : report.summary.complianceScore ?? report.integrityIndex ?? null;
+    if (report.partial) {
+        report.summary.complianceScore = null;
+        report.integrityIndex = undefined;
+    }
 
     const unifiedReport: UnifiedAuditReport = {
         documentId: options.documentId,
@@ -237,6 +247,7 @@ export async function runUnifiedAudit(options: UnifiedAuditOptions): Promise<Uni
         timestamp: new Date(),
         citations: context.citations,
         bibliography: context.bibliography,
+        pipelineReport: report,
         pipeline: {
             totalCitations: context.citations.length,
             verified,

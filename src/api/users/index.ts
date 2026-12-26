@@ -16,6 +16,8 @@ import { uploadAvatar } from "./avatar-express";
 import multer from "multer";
 import securityRouter from "./security";
 import securityLogRouter from "./security-log";
+import usernameRouter from "./username";
+import deletionRouter from "./deletion";
 
 const router: Router = Router();
 
@@ -277,6 +279,8 @@ router.get("/referrals", async (req, res) => {
   }
 });
 
+router.use("/username", usernameRouter);
+router.use("/deletion", deletionRouter);
 router.use("/security", securityRouter);
 router.use("/security-log", securityLogRouter);
 

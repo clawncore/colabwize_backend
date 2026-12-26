@@ -46,6 +46,7 @@ export class JobEventBus {
  */
 export class ExportJobWorker {
   private running = false;
+  private busy = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly pollMs: number;
 
@@ -84,12 +85,18 @@ export class ExportJobWorker {
   }
 
   private async tick(): Promise<void> {
+    // One conversion at a time. Chrome and Pandoc share this process with the
+    // API, so overlapping compiles will exhaust the instance.
+    if (this.busy) return;
+    this.busy = true;
     try {
       const job = await this.store.claimNext();
       if (!job) return;
       await this.runJob(job.id);
     } catch (e: any) {
       logger.error("ExportJobWorker tick error", { error: e.message });
+    } finally {
+      this.busy = false;
     }
   }
 }

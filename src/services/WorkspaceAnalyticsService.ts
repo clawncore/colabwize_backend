@@ -205,11 +205,12 @@ export class WorkspaceAnalyticsService {
     try {
       const project = await prisma.project.findUnique({
         where: { id: projectId },
-        include: {
+        select: {
+          id: true,
+          title: true,
+          status: true,
           tasks: {
-            include: {
-              assignees: { include: { user: true } },
-            },
+            select: { status: true, updated_at: true },
           },
         },
       });
@@ -267,7 +268,10 @@ export class WorkspaceAnalyticsService {
       // Get projects in this workspace
       const projects = await prisma.project.findMany({
         where: { workspace_id: workspaceId },
-        include: {
+        select: {
+          id: true,
+          title: true,
+          status: true,
           tasks: {
             select: { status: true },
           },

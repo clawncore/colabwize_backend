@@ -1,6 +1,15 @@
 import express, { Router } from "express";
 import { prisma } from "../lib/prisma";
 import logger from "../monitoring/logger";
+import { z } from "zod";
+
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (character) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[character]!));
+const confirmationSchema = z.object({
+  email: z.string().trim().email().max(320),
+  reasons: z.array(z.string().max(200)).max(10).default([]),
+  feedback: z.string().max(5000).default(""),
+});
 
 const router: Router = express.Router();
 
@@ -50,7 +59,7 @@ const PAGE_SHELL = (content: string) => `
  */
 router.get("/", async (req, res) => {
   try {
-    const email = req.query.email as string;
+    const email = typeof req.query.email === "string" ? req.query.email : "";
 
     if (!email) {
       return res.status(400).send(PAGE_SHELL(`<h1>Invalid Link</h1><p>This unsubscribe link is missing required information. Please use the link from your email.</p>`));
@@ -63,7 +72,7 @@ router.get("/", async (req, res) => {
       return res.send(PAGE_SHELL(`
         <div class="success-icon">✅</div>
         <h1>You're already opted out</h1>
-        <div class="email-badge">${email}</div>
+        <div class="email-badge">${escapeHtml(email)}</div>
         <p>This email address is already removed from our broadcast list. You will not receive any marketing emails from ColabWize.</p>
         <hr class="divider">
         <p class="footer-note">Note: Essential account emails (security alerts, OTPs) are not affected.</p>
@@ -74,7 +83,7 @@ router.get("/", async (req, res) => {
     // Show info page before confirming
     res.send(PAGE_SHELL(`
       <h1>Email Preferences</h1>
-      <div class="email-badge">${email}</div>
+      <div class="email-badge">${escapeHtml(email)}</div>
 
       <div class="info-box">
         <h3>If you unsubscribe, you will no longer receive:</h3>
@@ -119,7 +128,7 @@ router.get("/", async (req, res) => {
  */
 router.post("/", async (req, res) => {
   try {
-    const email = req.query.email as string;
+    const email = typeof req.query.email === "string" ? req.query.email : "";
 
     if (!email) {
       return res.status(400).send(PAGE_SHELL(`<h1>Invalid Request</h1><p>Missing email parameter.</p>`));
@@ -145,7 +154,7 @@ router.post("/", async (req, res) => {
     res.send(PAGE_SHELL(`
       <div class="success-icon">👋</div>
       <h1>You've been unsubscribed</h1>
-      <div class="email-badge">${email}</div>
+      <div class="email-badge">${escapeHtml(email)}</div>
       <p>We've successfully removed you from our broadcast list. You won't receive any more marketing emails from ColabWize.</p>
       <p>We're sorry to see you go. If you have feedback on how we can improve our communications, we'd love to hear it at <a href="mailto:support@colabwize.com" style="color: #0ea5e9;">support@colabwize.com</a>.</p>
       <hr class="divider">
@@ -167,11 +176,9 @@ import { sendEmail } from "../services/email/baseMailer";
  */
 router.post("/confirm", async (req, res) => {
   try {
-    const { email, reasons, feedback } = req.body;
-
-    if (!email) {
-      return res.status(400).json({ success: false, error: "Missing email" });
-    }
+    const parsed = confirmationSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ success: false, error: "Provide a valid email and feedback" });
+    const { email, reasons, feedback } = parsed.data;
 
     const user = await prisma.user.findUnique({ where: { email } });
 
@@ -209,17 +216,17 @@ router.post("/confirm", async (req, res) => {
         html: `
           <div style="font-family: sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;">
             <h2 style="color: #111827;">New Unsubscribe Feedback</h2>
-            <p><strong>User:</strong> ${email}</p>
-            <p><strong>Reasons:</strong> ${reasonText}</p>
+            <p><strong>User:</strong> ${escapeHtml(email)}</p>
+            <p><strong>Reasons:</strong> ${escapeHtml(reasonText)}</p>
             <div style="margin-top: 16px; padding: 16px; background: #f8fafc; border-radius: 8px;">
               <strong>Comments:</strong><br/>
-              ${messageBody.replace(/\n/g, '<br/>')}
+              ${escapeHtml(messageBody).replace(/\n/g, '<br/>')}
             </div>
             <p style="margin-top: 24px; font-size: 12px; color: #64748b;">This feedback was automatically forwarded from the Unsubscribe Page.</p>
           </div>
         `,
         text: `New Unsubscribe Feedback\nUser: ${email}\nReasons: ${reasonText}\nComments: ${messageBody}`
-      });
+      }).catch((error) => logger.error("Unsubscribe feedback delivery failed", { error }));
       
       logger.info(`[Unsubscribe] Feedback sent to support for: ${email}`);
     }

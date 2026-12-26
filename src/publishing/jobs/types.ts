@@ -22,7 +22,38 @@ export interface ExportJobSettings {
   cslStyle?: CslStyle;
   templateId?: string;
   enableCiteproc?: boolean;
+  /**
+   * When true, the worker formats in-text citations and the bibliography from
+   * the project's Citation rows (CSL) instead of the text painted in the editor.
+   */
+  compileCitations?: boolean;
+  /** Page columns. Conference templates (IEEE, ACM, Elsevier, Springer) use 2. */
+  columns?: 1 | 2;
+  /**
+   * When true, the HTTP handler only enqueues. Rendering happens on the worker.
+   */
+  defer?: boolean;
+  /** TipTap JSON snapshot to compile. Present for editor downloads. */
+  sourceContent?: unknown;
   title?: string;
+  /** Document author, used when delivering the compiled file to a library. */
+  author?: string;
+  /** Journal and student title-page fields. Written onto the paper and into the package. */
+  paper?: {
+    affiliation?: string;
+    email?: string;
+    orcid?: string;
+    runningHead?: string;
+    date?: string;
+    course?: string;
+    instructor?: string;
+    keywords?: string;
+    abstract?: string;
+    funding?: string;
+    conflictOfInterest?: string;
+    dataAvailability?: string;
+    targetJournal?: string;
+  };
   /** Phase 5: deliver the finished artifact to this destination (see destinations). */
   destination?: string;
   /** Publication Export Engine settings (submission packages). */
@@ -115,6 +146,7 @@ export function normalizeFormat(format: string): OutputFormat {
     "epub",
     "txt",
     "submission",
+    "pubrooter",
   ];
   const f = format.toLowerCase();
   if (allowed.includes(f as OutputFormat)) return f as OutputFormat;

@@ -25,3 +25,23 @@ build/
 !package.json
 !.swcrc
 !tsconfig.json
+
+# --- Local-only / junk (kept on disk, not in git) ---
+# Backups of a corrupted .git folder (1,000+ files)
+.git.corrupt*/
+*.bak
+*.bak-push
+# One-off maintenance scripts and generated SQL
+scripts/apply-academic-verification.js
+scripts/check-academic-tables.js
+scripts/check-subscription.ts
+scripts/fix-missing-subscriptions.ts
+scripts/verify-entitlements.ts
+scripts/verify_payg.ts
+scripts/generate-recovery-sql.js
+sql/recover_medium_content.sql
+# Manual webhook poke script (not a jest test)
+src/tests/test-webhook.ts
+# Scratch files
+tmp-*
+scratch/

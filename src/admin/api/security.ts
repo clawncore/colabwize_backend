@@ -7,6 +7,14 @@ import { prisma as prismaClient } from "../../lib/prisma";
 import type { PrismaClient } from "@prisma/client";
 import logger from "../../monitoring/logger";
 import { createAuditLog, extractAuditContext, getAdminEmail } from "../services/auditLogService";
+import { findTombstone, recordDeletedEmail, releaseEmail } from "../../services/deletedEmailRegistry";
+import {
+  DeletionBlockedError,
+  banAccount,
+  cancelScheduledDeletion,
+  scheduleAccountDeletion,
+  unbanAccount,
+} from "../../services/accountDeletion";
 
 const router: Router = express.Router();
 
@@ -449,6 +457,162 @@ router.post("/unlock-account", async (req, res) => {
   }
 });
 
+// ────────────────────────────────────────────────
+// Deleted and banned emails, scheduled deletions
+// ────────────────────────────────────────────────
+const blockedEmailInput = z.object({ email: z.string().trim().toLowerCase().email(), note: z.string().trim().max(500).optional() });
+
+router.get("/blocked-emails/lookup", async (req, res) => {
+  const input = z.object({ email: z.string().trim().toLowerCase().email() }).safeParse(req.query);
+  if (!input.success) return res.status(400).json({ success: false, error: "Enter a valid email." });
+  try {
+    const tombstone = await findTombstone(input.data.email);
+    res.json({ success: true, data: tombstone ? { blocked: true, ...tombstone } : { blocked: false } });
+  } catch (error: any) {
+    logger.error("Blocked email lookup error:", error);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  }
+});
+
+router.post("/blocked-emails", async (req, res) => {
+  const input = blockedEmailInput.safeParse(req.body);
+  if (!input.success) return res.status(400).json({ success: false, error: "Enter a valid email." });
+  try {
+    const adminEmail = getAdminEmail(req);
+    await recordDeletedEmail(db, input.data.email, { reason: "banned", note: input.data.note, blockedBy: adminEmail });
+    await createAuditLog({
+      action: "EMAIL_BANNED",
+      adminEmail,
+      entityType: "BlockedEmail",
+      entityId: "hashed",
+      metadata: { note: input.data.note ?? null },
+      ...extractAuditContext(req),
+    });
+    res.json({ success: true });
+  } catch (error: any) {
+    logger.error("Ban email error:", error);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  }
+});
+
+router.delete("/blocked-emails", async (req, res) => {
+  const input = blockedEmailInput.safeParse(req.body);
+  if (!input.success) return res.status(400).json({ success: false, error: "Enter a valid email." });
+  try {
+    const released = await releaseEmail(input.data.email);
+    if (!released) return res.status(404).json({ success: false, error: "That email is not blocked." });
+    await createAuditLog({
+      action: "EMAIL_RELEASED",
+      adminEmail: getAdminEmail(req),
+      entityType: "BlockedEmail",
+      entityId: "hashed",
+      metadata: { note: input.data.note ?? null },
+      ...extractAuditContext(req),
+    });
+    res.json({ success: true });
+  } catch (error: any) {
+    logger.error("Release email error:", error);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  }
+});
+
+router.get("/pending-deletions", async (_req, res) => {
+  try {
+    const users = await db.user.findMany({
+      where: { deletion_scheduled_for: { not: null } },
+      orderBy: { deletion_scheduled_for: "asc" },
+      take: 200,
+      select: { id: true, email: true, full_name: true, deletion_requested_at: true, deletion_scheduled_for: true },
+    });
+    res.json({ success: true, data: users });
+  } catch (error: any) {
+    logger.error("Pending deletions error:", error);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  }
+});
+
+router.post("/pending-deletions/:userId/cancel", async (req, res) => {
+  try {
+    const user = await db.user.findUnique({ where: { id: req.params.userId }, select: { deletion_scheduled_for: true } });
+    if (!user?.deletion_scheduled_for) return res.status(404).json({ success: false, error: "No scheduled deletion for this user." });
+    await cancelScheduledDeletion(req.params.userId);
+    await createAuditLog({
+      action: "ACCOUNT_DELETION_CANCELLED",
+      adminEmail: getAdminEmail(req),
+      entityType: "User",
+      entityId: req.params.userId,
+      ...extractAuditContext(req),
+    });
+    res.json({ success: true });
+  } catch (error: any) {
+    logger.error("Cancel deletion error:", error);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  }
+});
+router.post("/users/:userId/schedule-deletion", async (req, res) => {
+  const input = z.object({ force: z.boolean().optional(), note: z.string().trim().max(500).optional() }).safeParse(req.body ?? {});
+  if (!input.success) return res.status(400).json({ success: false, error: "Bad request" });
+  try {
+    const adminEmail = getAdminEmail(req);
+    const { purgeOn } = await scheduleAccountDeletion(req.params.userId, undefined, {
+      force: input.data.force,
+      initiatedBy: adminEmail,
+    });
+    await createAuditLog({
+      action: "ACCOUNT_DELETION_SCHEDULED",
+      adminEmail,
+      entityType: "User",
+      entityId: req.params.userId,
+      metadata: { force: input.data.force ?? false, note: input.data.note ?? null },
+      ...extractAuditContext(req),
+    });
+    res.json({ success: true, data: { purge_on: purgeOn } });
+  } catch (error: any) {
+    if (error instanceof DeletionBlockedError) {
+      return res.status(409).json({ success: false, error: error.message, blockers: error.blockers });
+    }
+    logger.error("Schedule deletion error:", error);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  }
+});
+
+router.post("/users/:userId/ban", async (req, res) => {
+  const input = z.object({ note: z.string().trim().max(500).optional() }).safeParse(req.body ?? {});
+  if (!input.success) return res.status(400).json({ success: false, error: "Bad request" });
+  try {
+    const adminEmail = getAdminEmail(req);
+    await banAccount(req.params.userId, adminEmail, input.data.note);
+    await createAuditLog({
+      action: "ACCOUNT_BANNED",
+      adminEmail,
+      entityType: "User",
+      entityId: req.params.userId,
+      metadata: { note: input.data.note ?? null },
+      ...extractAuditContext(req),
+    });
+    res.json({ success: true });
+  } catch (error: any) {
+    logger.error("Ban account error:", error);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  }
+});
+
+router.post("/users/:userId/unban", async (req, res) => {
+  try {
+    await unbanAccount(req.params.userId);
+    await createAuditLog({
+      action: "ACCOUNT_UNBANNED",
+      adminEmail: getAdminEmail(req),
+      entityType: "User",
+      entityId: req.params.userId,
+      ...extractAuditContext(req),
+    });
+    res.json({ success: true });
+  } catch (error: any) {
+    logger.error("Unban account error:", error);
+    res.status(500).json({ success: false, error: "Internal server error" });
+  }
+});
 // ────────────────────────────────────────────────
 // 2FA administration
 // ────────────────────────────────────────────────

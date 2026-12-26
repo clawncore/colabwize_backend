@@ -6,187 +6,214 @@ import { IEEEService } from "./ieeeService";
 import { DOAJService } from "./doajService";
 import { CrossRefService } from "./crossRefService";
 import logger from "../monitoring/logger";
-import { createHash } from "crypto";
+import { arxivQuery, parseQueryIntent, pubmedTerm, relevanceQuery, type QueryIntent } from "./paperSearch/queryIntent";
+import { dedupeAndRank, filterAndSort, type PaperSort, type RetrievedPaper } from "./paperSearch/rankPapers";
+import { normalizeDoi } from "./paperSearch/doi";
+import {
+    clearPaperSearchCache,
+    getSharedCached,
+    paperSearchCacheKey,
+    paperSearchCacheStats,
+    setSharedCached,
+} from "./paperSearch/searchCache";
 
-/** In-memory cache entry for search results */
-interface CacheEntry {
+const PER_SOURCE = 12;
+const SOURCE_TIMEOUT_MS = 8000;
+
+export interface PaperSearchOptions {
+    limit?: number;
+    offset?: number;
+    yearFrom?: number;
+    yearTo?: number;
+    openAccess?: boolean;
+    author?: string;
+    sort?: PaperSort;
+    sourcePreference?: string[];
+}
+
+export interface PaperSearchPage {
     papers: AcademicPaper[];
-    timestamp: number;
+    total: number;
+    offset: number;
+    limit: number;
 }
 
 export class AcademicSearchService {
-    /** In-memory cache: normalized query → results */
-    private static readonly queryCache = new Map<string, CacheEntry>();
-    /** Cache TTL: 1 hour */
-    private static readonly CACHE_TTL_MS = 60 * 60 * 1000;
-    /** Max cache entries before eviction */
-    private static readonly MAX_CACHE_ENTRIES = 500;
-
-    // Periodic eviction every 15 minutes to clean up expired entries
-    // Uses unref() so it doesn't keep the Node.js process alive during tests
-    static {
-        const timer = setInterval(() => {
-            const now = Date.now();
-            let evicted = 0;
-            for (const [key, entry] of AcademicSearchService.queryCache) {
-                if (now - entry.timestamp > AcademicSearchService.CACHE_TTL_MS) {
-                    AcademicSearchService.queryCache.delete(key);
-                    evicted++;
-                }
-            }
-            if (evicted > 0) {
-                logger.info(`[AcademicSearchService] Evicted ${evicted} expired cache entries.`);
-            }
-        }, 15 * 60 * 1000);
-        timer.unref(); // Don't keep process alive during tests
+    /**
+     * Search papers across the academic databases and return one ranked page.
+     * `limit` is the page size. Filters and paging are applied to the merged pool.
+     */
+    static async searchPapers(query: string, limit: number = 50, options?: PaperSearchOptions): Promise<AcademicPaper[]> {
+        const page = await this.searchPage(query, { ...options, limit: options?.limit ?? limit });
+        return page.papers;
     }
 
-    /**
-     * Normalize a query for consistent cache keys.
-     */
-    private static normalizeQuery(query: string): string {
-        return query.toLowerCase().trim().replace(/\s+/g, " ");
-    }
+    static async searchPage(query: string, options: PaperSearchOptions = {}): Promise<PaperSearchPage> {
+        const intent = parseQueryIntent(query);
+        const limit = clamp(options.limit ?? 20, 1, 50);
+        const offset = clamp(options.offset ?? 0, 0, 1000);
+        const intentYear = intent.kind === "author_year" ? intent.year : undefined;
+        const yearFrom = options.yearFrom ?? intentYear;
+        const yearTo = options.yearTo ?? intentYear;
 
-    /**
-     * Get cache key for a query.
-     */
-    private static cacheKey(query: string): string {
-        return createHash("sha256").update(this.normalizeQuery(query)).digest("hex");
-    }
-
-    /**
-     * Evict expired entries and enforce max size.
-     */
-    private static evictCache(): void {
-        const now = Date.now();
-        // Remove expired entries
-        for (const [key, entry] of this.queryCache) {
-            if (now - entry.timestamp > this.CACHE_TTL_MS) {
-                this.queryCache.delete(key);
-            }
-        }
-        // If still over limit, remove oldest entries
-        if (this.queryCache.size > this.MAX_CACHE_ENTRIES) {
-            const entries = Array.from(this.queryCache.entries());
-            entries.sort((a, b) => a[1].timestamp - b[1].timestamp);
-            const toRemove = entries.slice(0, this.queryCache.size - this.MAX_CACHE_ENTRIES);
-            for (const [key] of toRemove) {
-                this.queryCache.delete(key);
-            }
-        }
-    }
-
-    /**
-     * Search papers across multiple databases and aggregate results.
-     * Results are cached by normalized query to avoid redundant API calls
-     * when multiple citations search for the same paper.
-     */
-    static async searchPapers(query: string, limit: number = 50): Promise<AcademicPaper[]> {
-        const normalized = this.normalizeQuery(query);
-        const key = this.cacheKey(query);
-
-        // Check cache
-        const cached = this.queryCache.get(key);
-        if (cached && Date.now() - cached.timestamp < this.CACHE_TTL_MS) {
-            logger.info(`[AcademicSearchService] Cache hit for query: "${normalized.substring(0, 60)}..."`);
-            return this.deduplicateAndRank(cached.papers, limit);
+        if (!query.trim()) {
+            return { papers: [], total: 0, offset, limit };
         }
 
-        try {
-            // Search across all providers in parallel
-            const results = await Promise.allSettled([
-                SemanticScholarService.searchPapers(query, 10),
-                OpenAlexService.searchPapers(query, 10),
-                ArxivService.searchPapers(query, 10),
-                PubmedService.searchPapers(query, 10),
-                IEEEService.searchPapers(query, 10),
-                DOAJService.searchPapers(query, 10),
-                CrossRefService.searchPapers(query, 10)
-            ]);
+        const pool = await this.getPool(query, intent, yearFrom, yearTo);
+        const visible = filterAndSort(pool, {
+            yearFrom,
+            yearTo,
+            openAccess: options.openAccess,
+            author: options.author,
+            sort: options.sort,
+            sourcePreference: options.sourcePreference,
+        });
 
-            const allPapers: AcademicPaper[] = [];
-            results.forEach((result, index) => {
-                if (result.status === "fulfilled") {
-                    allPapers.push(...result.value);
-                } else {
-                    logger.warn(`Search provider ${index} failed`, { error: result.reason });
-                }
-            });
-
-            // Cache the full result set (before limit truncation)
-            this.evictCache();
-            this.queryCache.set(key, { papers: allPapers, timestamp: Date.now() });
-
-            // Deduplicate and rank
-            return this.deduplicateAndRank(allPapers, limit);
-
-        } catch (error: any) {
-            logger.error("Academic search aggregation failed", { error: error.message });
-            return [];
-        }
-    }
-
-    /**
-     * Clear the entire search cache. Useful for testing or admin operations.
-     */
-    static clearCache(): void {
-        this.queryCache.clear();
-    }
-
-    /**
-     * Get cache stats for monitoring.
-     */
-    static getCacheStats(): { size: number; maxEntries: number; ttlMs: number } {
         return {
-            size: this.queryCache.size,
-            maxEntries: this.MAX_CACHE_ENTRIES,
-            ttlMs: this.CACHE_TTL_MS,
+            papers: visible.slice(offset, offset + limit),
+            total: visible.length,
+            offset,
+            limit,
         };
     }
 
-    private static deduplicateAndRank(papers: AcademicPaper[], limit: number): AcademicPaper[] {
-        const uniquePapers: AcademicPaper[] = [];
-        const seenTitles = new Set<string>();
-
-        // Sort by Semantic Scholar prioritization, then by quality/citation count where available
-        const sorted = [...papers].sort((a, b) => {
-            if (a.source === "semantic_scholar" && b.source !== "semantic_scholar") return -1;
-            if (b.source === "semantic_scholar" && a.source !== "semantic_scholar") return 1;
-            return (b.citationCount || 0) - (a.citationCount || 0);
-        });
-
-        for (const paper of sorted) {
-            const normalizedTitle = paper.title.toLowerCase().trim().replace(/[^\w\s]/g, "");
-
-            // Check for near-duplicates (simple subset check for titles)
-            let isDuplicate = false;
-            if (seenTitles.has(normalizedTitle)) {
-                isDuplicate = true;
-            } else {
-                for (const existing of seenTitles) {
-                    if (normalizedTitle.includes(existing) || existing.includes(normalizedTitle)) {
-                        isDuplicate = true;
-                        break;
-                    }
-                }
-            }
-
-            if (!isDuplicate) {
-                uniquePapers.push(paper);
-                seenTitles.add(normalizedTitle);
-            }
-
-            if (uniquePapers.length >= limit) break;
-        }
-
-        return uniquePapers;
+    static clearCache(): void {
+        clearPaperSearchCache();
     }
 
-    /**
-     * "Legitimize" a claim: Find a real paper that supports a statement.
-     */
+    static getCacheStats(): { size: number; maxEntries: number; ttlMs: number } {
+        return paperSearchCacheStats();
+    }
+
+    /** Find a real paper that can support a statement. */
     static async findEvidenceForClaim(claim: string): Promise<AcademicPaper[]> {
         return this.searchPapers(claim, 5);
     }
+
+    private static async getPool(
+        query: string,
+        intent: QueryIntent,
+        yearFrom?: number,
+        yearTo?: number,
+    ): Promise<AcademicPaper[]> {
+        const normalized = query.toLowerCase().trim().replace(/\s+/g, " ");
+        const key = paperSearchCacheKey(
+            intent.kind === "doi"
+                ? `doi:${intent.doi}`
+                : `${normalized}|${yearFrom ?? ""}|${yearTo ?? ""}`,
+        );
+
+        const cached = await getSharedCached(key);
+        if (cached) {
+            logger.info(`[AcademicSearchService] Cache hit for "${normalized.slice(0, 60)}"`);
+            return cached;
+        }
+
+        let retrieved: RetrievedPaper[] = [];
+        if (intent.kind === "doi") {
+            retrieved = await this.lookupDoi(intent.doi);
+        }
+        if (retrieved.length === 0) {
+            retrieved = await this.fanOut(
+                intent,
+                intent.kind === "doi" ? undefined : yearFrom,
+                intent.kind === "doi" ? undefined : yearTo,
+            );
+        }
+
+        const ranked = dedupeAndRank(retrieved, intent);
+        if (ranked.length > 0) {
+            await setSharedCached(key, ranked);
+        }
+        return ranked;
+    }
+
+    private static async lookupDoi(doi: string): Promise<RetrievedPaper[]> {
+        const lookups = await Promise.allSettled([
+            withTimeout(OpenAlexService.getWorkByDoi(doi), SOURCE_TIMEOUT_MS, "openalex-doi"),
+            withTimeout(CrossRefService.getWorkByDOI(doi), SOURCE_TIMEOUT_MS, "crossref-doi"),
+            withTimeout(
+                SemanticScholarService.getPaperByDoi(doi).catch(() => null),
+                SOURCE_TIMEOUT_MS,
+                "semantic-scholar-doi",
+            ),
+        ]);
+
+        const papers: RetrievedPaper[] = [];
+        for (const result of lookups) {
+            if (result.status !== "fulfilled" || !result.value?.title) continue;
+            papers.push({
+                ...result.value,
+                doi: result.value.doi || normalizeDoi(doi) || doi,
+                sourceRank: 0,
+            });
+        }
+        return papers;
+    }
+
+    private static async fanOut(intent: QueryIntent, yearFrom?: number, yearTo?: number): Promise<RetrievedPaper[]> {
+        const text = relevanceQuery(intent);
+        const mode = intent.kind === "title"
+            ? "title"
+            : intent.kind === "author_year"
+                ? "author"
+                : intent.kind === "doi"
+                    ? "doi"
+                    : "keywords";
+        const years = { yearFrom, yearTo };
+
+        const providers: Array<{ name: string; run: () => Promise<AcademicPaper[]> }> = [
+            { name: "semantic_scholar", run: () => SemanticScholarService.searchPapers(text, PER_SOURCE, years) },
+            { name: "openalex", run: () => OpenAlexService.searchPapers(text, PER_SOURCE, years) },
+            { name: "arxiv", run: () => ArxivService.searchPapers(arxivQuery(intent, yearFrom, yearTo), PER_SOURCE) },
+            { name: "pubmed", run: () => PubmedService.searchPapers(pubmedTerm(intent, yearFrom, yearTo), PER_SOURCE) },
+            { name: "ieee", run: () => IEEEService.searchPapers(text, PER_SOURCE, years) },
+            { name: "doaj", run: () => DOAJService.searchPapers(text, PER_SOURCE) },
+            {
+                name: "crossref",
+                run: () => CrossRefService.searchPapers(text, PER_SOURCE, { ...years, mode }),
+            },
+        ];
+
+        const settled = await Promise.allSettled(
+            providers.map((provider) => withTimeout(provider.run(), SOURCE_TIMEOUT_MS, provider.name)),
+        );
+
+        const papers: RetrievedPaper[] = [];
+        settled.forEach((result, index) => {
+            if (result.status === "fulfilled") {
+                result.value.forEach((paper, rank) => {
+                    if (!paper.title?.trim()) return;
+                    papers.push({ ...paper, sourceRank: rank });
+                });
+                return;
+            }
+            logger.warn(`[AcademicSearchService] ${providers[index].name} failed`, {
+                error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+            });
+        });
+        return papers;
+    }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        promise.then(
+            (value) => {
+                clearTimeout(timer);
+                resolve(value);
+            },
+            (error: unknown) => {
+                clearTimeout(timer);
+                reject(error);
+            },
+        );
+    });
+}
+
+function clamp(value: number, min: number, max: number): number {
+    if (!Number.isFinite(value)) return min;
+    return Math.min(max, Math.max(min, Math.trunc(value)));
 }

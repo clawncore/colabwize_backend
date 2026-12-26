@@ -1,8 +1,67 @@
 import { Router, type Router as ExpressRouter } from "express";
+import multer from "multer";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { FeedbackService } from "../../services/feedbackService";
 import { authenticateExpressRequest } from "../../middleware/auth";
 import { verifyRecaptcha } from "../../utils/recaptcha";
 import logger from "../../monitoring/logger";
+import { uploadLimiter } from "../../middleware/rateLimiter";
+import { SupabaseStorageService } from "../../services/supabaseStorageService";
+import {
+  FEEDBACK_ATTACHMENT_PREFIX,
+  FEEDBACK_IMAGE_TYPES,
+  MAX_FEEDBACK_IMAGE_BYTES,
+  signAttachmentUrls,
+  validateAttachmentRefs,
+} from "../../services/feedbackAttachments";
+import {
+  getFeedbackEventsForOwner,
+  markFeedbackSeen,
+} from "../../services/feedbackWorkflow";
+
+const MAX_COMMENT_LENGTH = 5000;
+
+type FeedbackRow = {
+  attachment_urls?: string[];
+  assigned_to?: string | null;
+  awaiting_team?: boolean;
+  first_response_at?: Date | null;
+  last_user_reply_at?: Date | null;
+  last_team_activity_at?: Date | null;
+  user_seen_at?: Date | null;
+};
+
+/**
+ * What the author gets to see. Internal triage fields (who it is assigned to, whether the team
+ * owes a reply) stay on the server; the author only needs to know if something is new.
+ */
+function toAuthorView<T extends FeedbackRow>(row: T) {
+  const {
+    assigned_to: _assignedTo,
+    awaiting_team: _awaitingTeam,
+    first_response_at: _firstResponseAt,
+    last_user_reply_at: _lastUserReplyAt,
+    ...rest
+  } = row;
+  const activity = row.last_team_activity_at;
+  const hasUnreadReply = Boolean(
+    activity && (!row.user_seen_at || activity.getTime() > row.user_seen_at.getTime()),
+  );
+  return { ...rest, has_unread_reply: hasUnreadReply };
+}
+
+/** Same as toAuthorView, with stored screenshot references swapped for short-lived links. */
+async function toSignedAuthorView<T extends FeedbackRow>(row: T) {
+  const attachment_urls = await signAttachmentUrls(row.attachment_urls);
+  return toAuthorView({ ...row, attachment_urls });
+}
+
+const screenshotUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_FEEDBACK_IMAGE_BYTES, files: 1 },
+  fileFilter: (_req, file, callback) => callback(null, FEEDBACK_IMAGE_TYPES.has(file.mimetype)),
+}).single("file");
 
 const router: ExpressRouter = Router();
 
@@ -71,15 +130,15 @@ router.post("/public", async (req, res) => {
       title: feedbackData.title,
       description: feedbackData.description,
       status: "open",
-      attachment_urls: feedbackData.attachment_urls || [],
+      attachment_urls: [], // Uploads need a signed-in author
       browser_info: feedbackData.browser_info || null,
       os_info: feedbackData.os_info || null,
       screen_size: feedbackData.screen_size || null,
       user_plan: feedbackData.user_plan || null,
-      admin_notes: feedbackData.admin_notes || null,
+      admin_notes: null, // Only the team writes this
     });
 
-    return res.json({ success: true, feedback });
+    return res.json({ success: true, feedback: toAuthorView(feedback) });
   } catch (error) {
     logger.error("Error creating public feedback:", error);
     return res.status(500).json({
@@ -91,6 +150,41 @@ router.post("/public", async (req, res) => {
 
 // Apply authentication middleware to all subsequent routes
 router.use(authenticateExpressRequest);
+
+// Upload one screenshot. The returned reference goes into `attachment_urls` when sending.
+router.post("/upload", uploadLimiter, (req, res) => {
+  screenshotUpload(req, res, async (error) => {
+    if (error) {
+      return res.status(400).json({
+        success: false,
+        message:
+          error.code === "LIMIT_FILE_SIZE" ? "Screenshots must be 5 MB or smaller" : "Invalid screenshot upload",
+      });
+    }
+    const userId = (req as any).user?.id;
+    if (!userId) return res.status(401).json({ success: false, message: "User not authenticated" });
+    if (!req.file) {
+      return res.status(400).json({ success: false, message: "Choose a PNG, JPG, GIF or WebP image" });
+    }
+    try {
+      const filename = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, "_");
+      const result = await SupabaseStorageService.uploadFile(
+        req.file.buffer,
+        `feedback-${randomUUID()}-${filename}`,
+        req.file.mimetype,
+        userId,
+      );
+      return res.json({
+        success: true,
+        fileUrl: `${FEEDBACK_ATTACHMENT_PREFIX}${result.path}`,
+        fileName: filename,
+      });
+    } catch (uploadError) {
+      logger.error("Feedback screenshot upload failed", { error: uploadError });
+      return res.status(500).json({ success: false, message: "Failed to upload the screenshot. Please try again." });
+    }
+  });
+});
 
 // Create a new feedback item
 router.post("/", async (req, res) => {
@@ -130,6 +224,14 @@ router.post("/", async (req, res) => {
       });
     }
 
+    const attachments = validateAttachmentRefs(feedbackData.attachment_urls, userId || null);
+    if (!attachments) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid screenshots. Attach up to 4 images you uploaded yourself.",
+      });
+    }
+
     const feedback = await FeedbackService.createFeedback({
       user_id: userId || null,
       type: feedbackData.type,
@@ -138,15 +240,15 @@ router.post("/", async (req, res) => {
       title: feedbackData.title,
       description: feedbackData.description,
       status: "open",
-      attachment_urls: feedbackData.attachment_urls || [],
+      attachment_urls: attachments,
       browser_info: feedbackData.browser_info || null,
       os_info: feedbackData.os_info || null,
       screen_size: feedbackData.screen_size || null,
       user_plan: feedbackData.user_plan || null,
-      admin_notes: feedbackData.admin_notes || null,
+      admin_notes: null, // Only the team writes this
     });
 
-    return res.json({ success: true, feedback });
+    return res.json({ success: true, feedback: await toSignedAuthorView(feedback) });
   } catch (error) {
     logger.error("Error creating feedback:", error);
     return res.status(500).json({
@@ -183,7 +285,7 @@ router.get("/", async (req, res) => {
       limit ? parseInt(limit as string) : 50
     );
 
-    return res.json({ success: true, feedback: feedbackItems });
+    return res.json({ success: true, feedback: await Promise.all(feedbackItems.map(toSignedAuthorView)) });
   } catch (error) {
     logger.error("Error fetching feedback items:", error);
     return res.status(500).json({
@@ -208,7 +310,7 @@ router.get("/my", async (req, res) => {
 
     const feedbackItems = await FeedbackService.getUserFeedback(userId);
 
-    return res.json({ success: true, feedback: feedbackItems });
+    return res.json({ success: true, feedback: await Promise.all(feedbackItems.map(toSignedAuthorView)) });
   } catch (error) {
     logger.error("Error fetching user feedback:", error);
     return res.status(500).json({
@@ -242,7 +344,7 @@ router.get("/:id", async (req, res) => {
       });
     }
 
-    return res.json({ success: true, feedback });
+    return res.json({ success: true, feedback: await toSignedAuthorView(feedback) });
   } catch (error: any) {
     if (error.message === "Unauthorized access to feedback") {
       return res.status(403).json({
@@ -297,7 +399,7 @@ router.patch("/:id/status", async (req, res) => {
       adminNotes
     );
 
-    return res.json({ success: true, feedback });
+    return res.json({ success: true, feedback: toAuthorView(feedback) });
   } catch (error: any) {
     if (error.message === "Only administrators can update feedback status") {
       return res.status(403).json({
@@ -330,17 +432,24 @@ router.post("/:id/comments", async (req, res) => {
       });
     }
 
-    if (!commentData.content) {
+    const content = typeof commentData.content === "string" ? commentData.content.trim() : "";
+    if (!content) {
       return res.status(400).json({
         success: false,
         message: "Comment content is required",
       });
     }
+    if (content.length > MAX_COMMENT_LENGTH) {
+      return res.status(400).json({
+        success: false,
+        message: `Comments are limited to ${MAX_COMMENT_LENGTH} characters`,
+      });
+    }
 
     const comment = await FeedbackService.addFeedbackComment(userId, id, {
       user_id: userId || null,
-      content: commentData.content,
-      is_internal: commentData.is_internal || false,
+      content,
+      is_internal: commentData.is_internal === true,
     });
 
     return res.json({ success: true, comment });
@@ -351,6 +460,7 @@ router.post("/:id/comments", async (req, res) => {
         message: "Access denied",
       });
     }
+    if (error.message === "Feedback not found") return res.status(404).json({ success: false, message: "Feedback not found" });
 
     logger.error("Error adding feedback comment:", error);
     return res.status(500).json({
@@ -392,12 +502,49 @@ router.get("/:id/comments", async (req, res) => {
         message: "Access denied",
       });
     }
+    if (error.message === "Feedback not found") return res.status(404).json({ success: false, message: "Feedback not found" });
 
     logger.error("Error fetching feedback comments:", error);
     return res.status(500).json({
       success: false,
       message: "Failed to fetch feedback comments",
     });
+  }
+});
+
+// Status history for one of your own items
+router.get("/:id/events", async (req, res) => {
+  try {
+    const userId = (req as any).user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "User not authenticated" });
+    }
+    const events = await getFeedbackEventsForOwner(userId, req.params.id);
+    if (!events) {
+      return res.status(404).json({ success: false, message: "Feedback not found" });
+    }
+    return res.json({ success: true, events });
+  } catch (error) {
+    logger.error("Error fetching feedback events:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch feedback history" });
+  }
+});
+
+// The author opened the thread: clear the unread dot
+router.post("/:id/seen", async (req, res) => {
+  try {
+    const userId = (req as any).user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "User not authenticated" });
+    }
+    const updated = await markFeedbackSeen(userId, req.params.id);
+    if (!updated) {
+      return res.status(404).json({ success: false, message: "Feedback not found" });
+    }
+    return res.json({ success: true });
+  } catch (error) {
+    logger.error("Error marking feedback as seen:", error);
+    return res.status(500).json({ success: false, message: "Failed to update feedback" });
   }
 });
 

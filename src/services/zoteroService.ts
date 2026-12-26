@@ -134,6 +134,93 @@ export class ZoteroService {
     }
 
     /**
+     * Create a library item for the user's own paper and attach the compiled file.
+     * Zotero's upload is authorize → POST the prefixed body → register the key.
+     */
+    static async uploadCompiledFile(
+        zoteroUserId: string,
+        zoteroApiKey: string,
+        file: { fileName: string; mimeType: string; buffer: Buffer; title: string; author?: string },
+    ): Promise<{ parentKey: string; attachmentKey: string }> {
+        const creators = (file.author || "")
+            .split(",")
+            .map((name) => name.trim())
+            .filter(Boolean)
+            .map((name) => ({ creatorType: "author", name }));
+
+        const parent = await this.createItem(zoteroUserId, zoteroApiKey, {
+            itemType: "document",
+            title: file.title || file.fileName,
+            creators,
+            date: new Date().toISOString().slice(0, 10),
+            libraryCatalog: "ColabWize",
+        });
+        const parentKey = itemKeyFromCreate(parent);
+        if (!parentKey) throw new Error("Zotero did not return an item key");
+
+        const attachment = await this.createItem(zoteroUserId, zoteroApiKey, {
+            itemType: "attachment",
+            parentItem: parentKey,
+            linkMode: "imported_file",
+            title: file.fileName,
+            filename: file.fileName,
+            contentType: file.mimeType,
+        });
+        const attachmentKey = itemKeyFromCreate(attachment);
+        if (!attachmentKey) throw new Error("Zotero did not return an attachment key");
+
+        const { createHash } = await import("crypto");
+        const md5 = createHash("md5").update(file.buffer).digest("hex");
+        const authUrl = `https://api.zotero.org/users/${zoteroUserId}/items/${attachmentKey}/file`;
+        const headers = {
+            "Zotero-API-Key": zoteroApiKey,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "If-None-Match": "*",
+        };
+        const auth = await axios.post(
+            authUrl,
+            new URLSearchParams({
+                md5,
+                filename: file.fileName,
+                filesize: String(file.buffer.length),
+                mtime: String(Date.now()),
+            }).toString(),
+            { headers, validateStatus: () => true },
+        );
+        if (auth.status === 200) {
+            return { parentKey, attachmentKey };
+        }
+        if (auth.status !== 201) {
+            throw new Error(
+                `Zotero file authorization failed (${auth.status}): ${JSON.stringify(auth.data)}`,
+            );
+        }
+        const { url, contentType, prefix, suffix, uploadKey } = auth.data as {
+            url: string;
+            contentType: string;
+            prefix: string;
+            suffix: string;
+            uploadKey: string;
+        };
+        const body = Buffer.concat([
+            Buffer.from(prefix),
+            file.buffer,
+            Buffer.from(suffix),
+        ]);
+        await axios.post(url, body, { headers: { "Content-Type": contentType } });
+        const registered = await axios.post(authUrl, `upload=${encodeURIComponent(uploadKey)}`, {
+            headers,
+            validateStatus: () => true,
+        });
+        if (registered.status !== 204 && registered.status !== 200) {
+            throw new Error(
+                `Zotero file registration failed (${registered.status}): ${JSON.stringify(registered.data)}`,
+            );
+        }
+        return { parentKey, attachmentKey };
+    }
+
+    /**
      * Create a child note for a Zotero item
      */
     static async createNote(zoteroUserId: string, zoteroApiKey: string, parentKey: string, noteText: string) {
@@ -250,4 +337,12 @@ export class ZoteroService {
             throw new Error(`Failed to import Zotero item: ${error.message}`);
         }
     }
+}
+
+function itemKeyFromCreate(payload: any): string | undefined {
+    const successful = payload?.successful;
+    if (!successful) return undefined;
+    if (Array.isArray(successful)) return successful[0]?.key || successful[0]?.data?.key;
+    const first = successful["0"] || Object.values(successful)[0];
+    return (first as any)?.key || (first as any)?.data?.key;
 }

@@ -5,6 +5,39 @@ import {
 import { prisma } from "../../lib/prisma";
 import { getSafeString } from "../../utils/requestHelpers";
 import { TwoFactorService } from "../../services/TwoFactorService";
+import { getAccountVerification } from "../../services/accountVerification";
+import { nextUsernameChange } from "./username";
+import { DeletionBlockedError, scheduleAccountDeletion } from "../../services/accountDeletion";
+import { DELETED_EMAIL_MESSAGE, isEmailDeleted } from "../../services/deletedEmailRegistry";
+
+/** Once an account is verified, identity details are locked so the badge stays truthful. */
+async function identityLockResponse(
+  userId: string,
+  next: { full_name?: string; user_type?: string; field_of_study?: string; institution?: string }
+): Promise<Response | null> {
+  const verification = await getAccountVerification(userId);
+  if (verification.status !== "VERIFIED") return null;
+  const stored = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { full_name: true, user_type: true, field_of_study: true, institution: true },
+  });
+  if (!stored) return null;
+  const changed = (value: string | undefined, current: string | null) =>
+    value !== undefined && value !== (current ?? "");
+  const violates =
+    changed(next.full_name, stored.full_name) ||
+    changed(next.user_type, stored.user_type) ||
+    changed(next.field_of_study, stored.field_of_study) ||
+    changed(next.institution, stored.institution);
+  if (!violates) return null;
+  return new Response(
+    JSON.stringify({
+      success: false,
+      error: "Your name, position, institution and discipline are locked because your account is verified.",
+    }),
+    { status: 403, headers: { "Content-Type": "application/json" } }
+  );
+}
 
 // Request OTP for profile update
 export async function POST_REQUEST_OTP(request: Request) {
@@ -206,6 +239,8 @@ export async function GET(request: Request) {
         id: true,
         email: true,
         full_name: true,
+        username: true,
+        username_changed_at: true,
         phone_number: true,
         user_type: true,
         field_of_study: true,
@@ -213,6 +248,7 @@ export async function GET(request: Request) {
         institution: true,
         location: true,
         two_factor_enabled: true,
+        email_verified: true,
         email_unusual_logins: true,
         notify_new_devices: true,
         zotero_user_id: true,
@@ -245,10 +281,15 @@ export async function GET(request: Request) {
       },
     });
 
+    const verification = await getAccountVerification(user.id);
+    const { username_changed_at, ...publicUser } = prismaUser;
     const responseData = {
       success: true,
       user: {
-        ...prismaUser,
+        ...publicUser,
+        username: prismaUser.username || prismaUser.email.split("@")[0],
+        username_next_change_at: nextUsernameChange(username_changed_at),
+        identity_locked: verification.status === "VERIFIED",
         subscription: subscription || null,
         zotero_user_id: prismaUser.zotero_user_id || null,
         mendeley_access_token: prismaUser.mendeley_access_token || null,
@@ -342,6 +383,9 @@ export async function PUT(request: Request) {
         }
       );
     }
+
+    const locked = await identityLockResponse(user.id, { full_name, user_type, field_of_study, institution });
+    if (locked) return locked;
 
     // Update user in database
     const updatedUser = await prisma.user.update({
@@ -488,34 +532,41 @@ export async function DELETE(request: Request & { user?: { id: string } }) {
       }
     }
 
-    // Get password from request body for verification
-    let body;
+    // Re-authenticate: a password (or an emailed code) is always required.
+    let body: Record<string, string> = {};
     try {
-      body = await request.json();
-    } catch (error) {
+      body = ((await request.json()) as Record<string, string>) || {};
+    } catch {
       body = {};
     }
-
-    const { password = "", confirmPassword = "" } = (body as Record<string, string>) || {};
-
-    // Verify password before deleting account
-    if (confirmPassword) {
-      const client = await getSupabaseClient();
-      if (!client) {
-        return new Response(
-          JSON.stringify({ error: "Supabase client not initialized" }),
-          {
-            status: 500,
-            headers: { "Content-Type": "application/json" },
-          }
-        );
-      }
-      const { data, error } = await client.auth.signInWithPassword({
-        email: user.email || "",
-        password: confirmPassword,
+    const secret = body.confirmPassword || body.password || "";
+    const otp = body.otp || "";
+    if (!secret && !otp) {
+      return new Response(JSON.stringify({ error: "Confirm with your password to delete your account." }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
       });
+    }
 
-      if (error || !data?.user) {
+    if (otp) {
+      const { OTPService } = await import("../../services/otpService.js");
+      if (!(await OTPService.verifyOTP(user.id, otp))) {
+        return new Response(JSON.stringify({ error: "Invalid or expired code" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+    } else {
+      const stored = await prisma.user.findUnique({ where: { id: user.id }, select: { email: true } });
+      const client = await getSupabaseClient();
+      if (!client || !stored) {
+        return new Response(JSON.stringify({ error: "Could not verify your identity" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      const { data, error } = await client.auth.signInWithPassword({ email: stored.email, password: secret });
+      if (error || !data?.user || data.user.id !== user.id) {
         return new Response(JSON.stringify({ error: "Invalid password" }), {
           status: 401,
           headers: { "Content-Type": "application/json" },
@@ -523,28 +574,23 @@ export async function DELETE(request: Request & { user?: { id: string } }) {
       }
     }
 
-    // Delete user from database
-    await prisma.user.delete({
-      where: { id: user.id },
-    });
-
-    // Delete user from Supabase Auth
-    const adminClient = await getSupabaseAdminClient();
-    if (adminClient) {
-      const { error: deleteError } = await adminClient.auth.admin.deleteUser(
-        user.id
-      );
-
-      if (deleteError) {
-        console.error("Error deleting user from Supabase Auth:", deleteError);
-        // Don't return error here as the database deletion was successful
+    try {
+      const header = request.headers.get("authorization");
+      await scheduleAccountDeletion(user.id, header?.startsWith("Bearer ") ? header.slice(7) : undefined);
+    } catch (error) {
+      if (error instanceof DeletionBlockedError) {
+        return new Response(JSON.stringify({ success: false, error: error.message, blockers: error.blockers }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        });
       }
+      throw error;
     }
 
     return new Response(
       JSON.stringify({
         success: true,
-        message: "Account deleted successfully",
+        message: "Account scheduled for deletion. A restore link has been emailed.",
       }),
       {
         status: 200,
@@ -644,6 +690,9 @@ export async function updateProfileWithOTP(request: Request) {
       }
     }
 
+    const locked = await identityLockResponse(user.id, { full_name, user_type, field_of_study, institution });
+    if (locked) return locked;
+
     // Prepare update data
     const updateData: any = {
       updated_at: new Date(),
@@ -660,6 +709,13 @@ export async function updateProfileWithOTP(request: Request) {
     if (body.zotero_auto_sync !== undefined) updateData.zotero_auto_sync = zotero_auto_sync;
 
     // If email is being updated, we need to handle it separately
+    if (email && email !== user.email && (await isEmailDeleted(email))) {
+      return new Response(JSON.stringify({ success: false, error: DELETED_EMAIL_MESSAGE }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
     if (email && email !== user.email) {
       // This would require a different flow in Supabase
       return new Response(

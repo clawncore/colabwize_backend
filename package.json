@@ -9,14 +9,15 @@
   "scripts": {
     "start": "node dist/hybrid/main-server.js",
     "dev": "tsx watch src/hybrid/main-server.ts",
-    "test": "jest test --runInBand",
+    "test": "jest --runInBand",
     "build": "npx rimraf dist && NODE_OPTIONS=--max-old-space-size=4096 tsc",
     "check-env": "node scripts/check-environment.js",
     "postinstall": "node scripts/setup-puppeteer.js && prisma generate",
     "db:generate": "prisma generate",
     "migrate:sql": "node scripts/migrate-sql.js",
     "backup:local": "node scripts/backup-local.js",
-    "import:medium": "tsx scripts/import-medium.js"
+    "import:medium": "tsx scripts/import-medium.js",
+    "test:integration": "jest --config jest.integration.config.js --runInBand"
   },
   "dependencies": {
     "@ai-sdk/openai": "^3.0.12",
@@ -37,6 +38,7 @@
     "@tiptap/extension-color": "^2.27.2",
     "@tiptap/extension-document": "^2.27.2",
     "@tiptap/extension-font-family": "^2.27.2",
+    "@tiptap/extension-hard-break": "^2.27.2",
     "@tiptap/extension-heading": "^2.27.2",
     "@tiptap/extension-horizontal-rule": "^2.27.2",
     "@tiptap/extension-image": "^2.27.2",

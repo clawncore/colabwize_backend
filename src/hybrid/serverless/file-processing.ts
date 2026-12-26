@@ -1,3 +1,5 @@
+import { randomUUID } from "crypto";
+import { CreditService } from "../../services/CreditService";
 import { prisma } from "../../lib/prisma";
 import logger from "../../monitoring/logger";
 import { ExportService } from "../../services/exportService";
@@ -48,7 +50,7 @@ export default async function fileProcessing(req: FileProcessingRequest) {
         success: false,
         message: error.message || "File processing failed",
       }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
+      { status: /insufficient.credit/i.test(error.message || "") ? 402 : 500, headers: { "Content-Type": "application/json" } }
     );
   }
 }
@@ -104,7 +106,9 @@ async function processDocumentImport(fileData: any, userId: string) {
 
 // Unified export implementation
 async function handleDirectExport(fileData: any, userId: string, format: "pdf" | "docx") {
+  let reservationReference: string | null = null;
   try {
+    if (!fileData.htmlContent) throw new Error("Missing HTML content for direct export path");
     const user = await prisma.user.findUnique({
       where: { id: userId },
       include: { subscription: true },
@@ -124,16 +128,10 @@ async function handleDirectExport(fileData: any, userId: string, format: "pdf" |
         sub?.plan !== "free" &&
         entitlementLive;
       if (!isPaid) {
-        // Flat 1 credit charge for free users, unlimited if paid. Uses the
-        // ledger-based reserve path so the spend is idempotent and rolls back
-        // via refundCredits if the export fails.
-        const { CreditService } = await import("../../services/CreditService.js");
-        const COST = 1;
-
-        if (!(await CreditService.hasEnoughCredits(userId, COST))) {
-          throw new Error("INSUFFICIENT_CREDITS");
-        }
-        await CreditService.reserveCredits(userId, COST, `export_pdf_${userId}`);
+        // Each conversion is a separate operation; reserve atomically in the ledger.
+        const reference = `export_pdf_${randomUUID()}`;
+        await CreditService.reserveCredits(userId, 1, reference);
+        reservationReference = reference;
       }
     }
 
@@ -164,6 +162,13 @@ async function handleDirectExport(fileData: any, userId: string, format: "pdf" |
       },
     });
   } catch (error: any) {
+    if (reservationReference) {
+      try {
+        await CreditService.refundCredits(userId, 1, reservationReference, "PDF conversion failed");
+      } catch (refundError) {
+        logger.error("Failed to refund PDF export reservation", { userId, reference: reservationReference, error: refundError });
+      }
+    }
     logger.error(`Error generating ${format} export`, { error });
     throw error;
   }

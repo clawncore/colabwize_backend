@@ -1,3 +1,4 @@
+import { findAccessibleAuthorshipProject } from "./projectAccess";
 import express, { Request, Response } from "express";
 import { z } from "zod";
 import { authenticateExpressRequest } from "../../middleware/auth";
@@ -17,21 +18,7 @@ type AuthenticatedRequest = Request & {
 
 const getUserId = (req: AuthenticatedRequest) => req.user?.id;
 
-const ensureProjectAccess = async (projectId: string, userId: string) => {
-  const project = await prisma.project.findFirst({
-    where: {
-      id: projectId,
-      OR: [
-        { user_id: userId },
-        { collaborators: { some: { user_id: userId } } },
-        { workspace: { members: { some: { user_id: userId } } } },
-      ],
-    },
-    select: { id: true },
-  });
-
-  return Boolean(project);
-};
+const ensureProjectAccess = findAccessibleAuthorshipProject;
 
 const evidenceStrengthSchema = z.enum(["strong", "medium", "weak"]);
 const evidenceTypeSchema = z.enum([
@@ -100,7 +87,7 @@ const editLiteSchema = z.object({
 });
 
 const copyPasteFindingSchema = editLiteSchema.extend({
-  copyPasteReason: z.enum(["largeSingleEvent", "rapidInsertionBurst"]),
+  copyPasteReason: z.enum(["largeSingleEvent", "rapidInsertionBurst", "clipboard"]),
   copyPasteChars: z.number().int().nonnegative(),
   copyPasteDurationMs: z.number().int().nonnegative(),
   copyPasteSourceEdits: z.number().int().nonnegative(),
@@ -122,6 +109,10 @@ const writingSessionSnapshotSchema = z.object({
   savedAt: z.string().datetime().optional(),
   sessions: z.array(writingSessionSchema).max(1000),
   copyPastes: z.array(copyPasteFindingSchema).max(500),
+  aiInserts: z.array(z.object({
+    chars: z.number().int().nonnegative(),
+    time: z.number(),
+  })).max(500).optional(),
   metrics: z.object({
     totalTimeMs: z.number().nonnegative(),
     editCount: z.number().int().nonnegative(),
@@ -170,7 +161,7 @@ router.post(
         });
       }
 
-      const result = await AuthorshipEvidenceService.recordEvidenceBatch(batch);
+      const result = await AuthorshipEvidenceService.recordEvidenceBatch({ ...batch, source: "client_batch" });
 
       return res.status(201).json({
         success: true,
@@ -287,7 +278,7 @@ router.get(
         });
       }
 
-      const report = await AuthorshipConfidenceService.generateProjectReport(
+      const report = await AuthorshipConfidenceService.evaluate(
         parsedProjectId.data,
         userId
       );
@@ -297,7 +288,7 @@ router.get(
         data: report,
       });
     } catch (error) {
-      logger.error("Confidence report generation error", { error: error instanceof Error ? error.message : String(error) });
+      logger.error("Confidence report evaluation error", { error: error instanceof Error ? error.message : String(error) });
       return res.status(500).json({
         success: false,
         error: "Failed to generate authorship confidence report",
@@ -403,66 +394,11 @@ router.post(
 router.post(
   "/v2/anomalies",
   authenticateExpressRequest,
-  async (req: Request, res: Response) => {
-    try {
-      const userId = getUserId(req as AuthenticatedRequest);
-      if (!userId) {
-        return res.status(401).json({
-          success: false,
-          error: "Authentication required",
-        });
-      }
-
-      const anomalySchema = z.object({
-        projectId: z.string().uuid(),
-        userId: z.string().uuid().optional(),
-        evidenceId: z.string().optional(),
-        anomalyType: z.string().max(120),
-        severity: z.enum(["low", "medium", "high", "critical"]),
-        score: z.number().nonnegative().max(100),
-        message: z.string().max(500),
-        metadata: z.record(z.string(), z.unknown()).optional(),
-        detectedAt: z.string().datetime().optional(),
-      });
-
-      const parsed = anomalySchema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({
-          success: false,
-          error: "Invalid anomaly payload",
-          details: parsed.error.flatten(),
-        });
-      }
-
-      if (!(await ensureProjectAccess(parsed.data.projectId, userId))) {
-        return res.status(403).json({
-          success: false,
-          error: "You do not have access to this project",
-        });
-      }
-
-      if (parsed.data.userId && parsed.data.userId !== userId) {
-        return res.status(403).json({
-          success: false,
-          error: "Anomalies can only be recorded for the authenticated user",
-        });
-      }
-
-      const anomalyId = await AuthorshipEvidenceService.recordAnomaly({
-        ...parsed.data,
-        userId,
-      });
-
-      return res.status(201).json({
-        success: true,
-        data: { anomalyId },
-      });
-    } catch (error) {
-      return res.status(500).json({
-        success: false,
-        error: "Failed to record authorship anomaly",
-      });
-    }
+  async (_req: Request, res: Response) => {
+    return res.status(403).json({
+      success: false,
+      error: "Anomalies are recorded by the server from observed character updates.",
+    });
   }
 );
 

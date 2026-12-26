@@ -1,3 +1,4 @@
+import JSZip from "jszip";
 import { PandocOutputAdapter, PandocRunner } from "../pandocAdapter";
 import type { CanonicalDocument } from "../../cdm";
 import { makeSampleCdm } from "../../../test-utils/fixtures";
@@ -63,6 +64,22 @@ describe("PandocOutputAdapter", () => {
     expect(calls[0].args).toEqual(
       expect.arrayContaining(["-M", "title=My Paper"]),
     );
+  });
+
+  it("writes a two-column Word section when the paper geometry asks for it", async () => {
+    const source = new JSZip();
+    source.file(
+      "word/document.xml",
+      `<?xml version="1.0"?><w:document><w:body><w:p/><w:sectPr><w:pgSz w:w="12240"/></w:sectPr></w:body></w:document>`,
+    );
+    const buffer = await source.generateAsync({ type: "nodebuffer" });
+    const runner: PandocRunner = { async run() { return buffer; } };
+    const adapter = new PandocOutputAdapter({ format: "docx", formats: ["docx"], runner });
+    const cdm = makeSampleCdm();
+    cdm.settings.pageGeometry.columns = 2;
+    const res = await adapter.generate(cdm, { format: "docx" });
+    const xml = await (await JSZip.loadAsync(res.buffer)).file("word/document.xml")!.async("string");
+    expect(xml).toContain('<w:cols w:num="2" w:space="360"/>');
   });
 
   it("does not enable citeproc when references lack CSL-JSON", async () => {

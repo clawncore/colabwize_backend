@@ -1,10 +1,42 @@
 import express, { Request, Response } from "express";
 import { initializePrisma } from "../../lib/prisma-async";
 import logger from "../../monitoring/logger";
+import { AIChatService } from "../../services/aiChatService";
 import { PaperDiscoveryService } from "../../services/paperDiscoveryService";
 import { OpenAIService } from "../../services/openaiService";
+import { z } from "zod";
+import { ChatWithPapersService } from "../../services/chatWithPapersService";
+import { loadManuscriptExcerpt } from "../../services/manuscriptExcerpt";
+import { PDF_CHAT_LOCKED_MESSAGE, canUsePdfChat } from "../../services/pdfChatLimits";
+import { checkProjectAccess } from "../../lib/auth-helpers";
+import { BillingGateway, BillingError } from "../../billing/BillingGateway";
 
 const router = express.Router();
+
+const paperChatSchema = z.object({
+  query: z.string().trim().min(1).max(12000),
+  paperIds: z.array(z.string().min(1).max(500)).min(1).max(20),
+  projectId: z.string().uuid().optional(),
+  history: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().max(12000) })).max(30).default([]),
+});
+
+router.post("/chat", async (req: Request, res: Response) => {
+  const userId = (req as AuthenticatedRequest).user?.id;
+  if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+  const parsed = paperChatSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ success: false, message: "Provide a question and up to 20 paper IDs" });
+  try {
+    const { query, paperIds, projectId, history } = parsed.data;
+    if (projectId && !await checkProjectAccess(projectId, userId)) return res.status(403).json({ success: false, message: "Project access denied" });
+    const answer = await BillingGateway.withFeature(userId, "ai_chat", { inputWords: query.split(/\s+/).length },
+      () => ChatWithPapersService.chat(query, paperIds, history, projectId, undefined, userId));
+    return res.json({ success: true, data: answer });
+  } catch (error) {
+    if (error instanceof BillingError) return res.status(error.code === "INSUFFICIENT_CREDITS" ? 402 : 403).json({ success: false, code: error.code, message: error.message });
+    logger.error("Paper chat failed", { error });
+    return res.status(500).json({ success: false, message: "Could not answer your question. Please try again." });
+  }
+});
 
 interface AuthenticatedRequest extends Request {
   user?: {
@@ -139,7 +171,16 @@ router.post("/chat-project", async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
 
-    const { message, projectId, history = [] } = req.body;
+    const { message, projectId, history = [], sessionId } = req.body;
+    const chatSessionId = typeof sessionId === "string" && sessionId.length <= 100 ? sessionId : undefined;
+
+    if (!(await canUsePdfChat(userId, "project"))) {
+      return res.status(403).json({
+        success: false,
+        error: "PDF_CHAT_LOCKED",
+        message: PDF_CHAT_LOCKED_MESSAGE.project,
+      });
+    }
 
     if (!message || !projectId) {
       return res
@@ -158,7 +199,6 @@ router.post("/chat-project", async (req: Request, res: Response) => {
       select: {
         id: true,
         title: true,
-        content: true,
       },
     });
 
@@ -189,32 +229,21 @@ router.post("/chat-project", async (req: Request, res: Response) => {
       relevantDocs = [];
     }
 
-    if (relevantDocs.length === 0) {
-      // Fallback: extract plain text from the project's Tiptap JSON content
-      let fallbackContext = "";
-      if (project.content) {
-        try {
-          const extractText = (node: any): string => {
-            if (!node) return "";
-            // Handle raw array (top-level content array without doc wrapper)
-            if (Array.isArray(node)) {
-              return node.map(extractText).join("\n");
-            }
-            if (node.type === "text") return node.text || "";
-            if (Array.isArray(node.content)) {
-              const sep =
-                node.type === "paragraph" || node.type === "heading"
-                  ? "\n"
-                  : " ";
-              return node.content.map(extractText).join(sep);
-            }
-            return "";
-          };
-          fallbackContext = extractText(project.content as any).trim();
-        } catch (_) {
-          /* ignore */
-        }
-      }
+    // Papers the user added to this project (fetched or uploaded) are searched too.
+    let paperDocs: any[] = [];
+    try {
+      paperDocs = await VectorStoreService.search(
+        message,
+        { type: "paper", projectId, userId },
+        4,
+      );
+    } catch (_paperErr) {
+      paperDocs = [];
+    }
+
+    if (relevantDocs.length === 0 && paperDocs.length === 0) {
+      // Plain text only. The manuscript JSON stays in Postgres.
+      const fallbackContext = await loadManuscriptExcerpt(projectId);
 
       if (!fallbackContext) {
         return res.status(200).json({
@@ -223,11 +252,7 @@ router.post("/chat-project", async (req: Request, res: Response) => {
         });
       }
 
-      // Truncate to ~12k chars (roughly 3000 tokens) to fit within limits
-      const truncated =
-        fallbackContext.length > 12000
-          ? fallbackContext.slice(0, 12000) + "..."
-          : fallbackContext;
+      const truncated = fallbackContext;
 
       const { ChatOpenAI } = await import("@langchain/openai");
       const { SecretsService } = await import("../../services/secrets-service.js");
@@ -257,13 +282,23 @@ Please answer based on the provided content. If the content doesn't contain enou
         temperature: 0.7,
       });
       const fallbackResponse = await model.invoke(fallbackPrompt);
-      return res.json({ answer: fallbackResponse.content as string });
+      const fallbackAnswer = fallbackResponse.content as string;
+      if (chatSessionId) await AIChatService.appendExchange(chatSessionId, userId, String(message), fallbackAnswer);
+      return res.json({ answer: fallbackAnswer });
     }
 
-    // Build context from relevant documents
-    const context = relevantDocs
-      .map((doc: any, idx: number) => `[${idx + 1}] ${doc.pageContent}`)
+    // Build context from the manuscript and from the project's papers, labelled so the
+    // answer can say which one a point came from.
+    const manuscriptContext = relevantDocs
+      .map((doc: any, idx: number) => `[Manuscript ${idx + 1}] ${doc.pageContent}`)
       .join("\n\n");
+    const paperContext = paperDocs
+      .map(
+        (doc: any, idx: number) =>
+          `[Source ${idx + 1}: ${doc.metadata?.filename ?? "paper"}] ${doc.pageContent}`,
+      )
+      .join("\n\n");
+    const context = [manuscriptContext, paperContext].filter(Boolean).join("\n\n");
 
     // Build conversation history
     const conversationHistory = history
@@ -276,7 +311,7 @@ Please answer based on the provided content. If the content doesn't contain enou
     // Create prompt for LLM
     const prompt = `You are a helpful assistant answering questions about a project titled "${project.title}".
 
-Context from the project:
+Context from the project. "Manuscript" passages are the user's own writing; "Source" passages come from papers they added to this project, so say which one you are using:
 ${context}
 
 ${conversationHistory ? `Previous conversation:\n${conversationHistory}\n` : ""}
@@ -300,6 +335,7 @@ Please answer based on the provided context. If the context doesn't contain enou
     // Generate response
     const response = await model.invoke(prompt);
     const answer = response.content as string;
+    if (chatSessionId) await AIChatService.appendExchange(chatSessionId, userId, String(message), answer);
 
     return res.json({ answer });
   } catch (error: any) {

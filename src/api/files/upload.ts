@@ -3,6 +3,7 @@ import multer from "multer";
 import { authenticateExpressRequest } from "../../middleware/auth";
 import { prisma } from "../../lib/prisma";
 import logger from "../../monitoring/logger";
+import { EXTERNAL_FILE_PREFIX } from "../../services/annotationService";
 import { StorageService } from "../../services/storageService";
 import { SupabaseStorageService } from "../../services/supabaseStorageService";
 import { v4 as uuidv4 } from "uuid";
@@ -353,7 +354,11 @@ router.get(
       const { projectId, page = 1, limit = 10 } = req.query;
 
       // Build query based on filters
-      const whereClause: any = { user_id: userId };
+      // Annotation anchors for papers read from a URL or DOI are not uploads.
+      const whereClause: any = {
+        user_id: userId,
+        NOT: { file_path: { startsWith: EXTERNAL_FILE_PREFIX } },
+      };
       if (projectId) {
         whereClause.project_id = projectId as string;
       }

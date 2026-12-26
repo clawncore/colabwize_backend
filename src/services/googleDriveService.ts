@@ -3,6 +3,10 @@ import { OAuth2Client } from "google-auth-library";
 import { prisma } from "../lib/prisma";
 import { Readable } from "stream";
 import { TokenCrypto } from "./crypto/tokenCrypto";
+import {
+  assertAllowedDocumentFile,
+  isAllowedDocumentFile,
+} from "../utils/documentFileValidation";
 
 /**
  * Service for interacting with Google Drive API.
@@ -139,23 +143,15 @@ export class GoogleDriveService {
     // Clamp pageSize to Google's max of 1000, default 100
     const limit = Math.min(Math.max(pageSize, 1), 1000);
 
-    // List document & PDF files only (no images, videos, etc.)
+    // List only formats supported by document import.
     const query = encodeURIComponent(
       "trashed = false and (" +
       "mimeType = 'application/vnd.google-apps.document' or " +
-      "mimeType = 'application/vnd.google-apps.spreadsheet' or " +
-      "mimeType = 'application/vnd.google-apps.presentation' or " +
       "mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' or " +
-      "mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' or " +
-      "mimeType = 'application/vnd.openxmlformats-officedocument.presentationml.presentation' or " +
-      "mimeType = 'application/pdf' or " +
-      "mimeType = 'application/msword' or " +
       "mimeType = 'application/rtf' or " +
+      "mimeType = 'text/rtf' or " +
       "mimeType = 'text/plain' or " +
-      "mimeType = 'text/csv' or " +
-      "mimeType contains 'word' or " +
-      "mimeType contains 'pdf' or " +
-      "mimeType contains 'text'" +
+      "mimeType = 'application/vnd.oasis.opendocument.text'" +
       ")"
     );
 
@@ -196,7 +192,16 @@ export class GoogleDriveService {
 
       const data = await res.json();
       return {
-        files: data.files || [],
+        files: (data.files || []).filter((file: any) => {
+          if (file.mimeType === "application/vnd.google-apps.document") {
+            return isAllowedDocumentFile(
+              `${file.name}.docx`,
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            );
+          }
+          const size = file.size ? parseInt(file.size, 10) : undefined;
+          return isAllowedDocumentFile(file.name, file.mimeType, size);
+        }),
         nextPageToken: data.nextPageToken || null,
       };
     } catch (e: any) {
@@ -223,12 +228,17 @@ export class GoogleDriveService {
    * Uses raw fetch with Bearer token (same pattern as OneDrive).
    * Validates file size before streaming.
    */
-  static async getFileContent(userId: string, fileId: string) {
+  static async getFileContent(
+    userId: string,
+    fileId: string,
+    maxSizeBytes: number = this.maxDownloadSize,
+    validateDocument: boolean = false,
+  ) {
     const accessToken = await this.getAccessToken(userId);
 
     // Get file metadata first (includes size)
     const metaRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${fileId}?fields,name,mimeType,size`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size`,
       { headers: { Authorization: `Bearer ${accessToken}` } },
     );
 
@@ -241,10 +251,22 @@ export class GoogleDriveService {
 
     if (!file.mimeType) throw new Error("Could not determine file type");
 
-    // Validate file size
-    if (file.size && parseInt(file.size, 10) > this.maxDownloadSize) {
-      const sizeMB = (parseInt(file.size, 10) / (1024 * 1024)).toFixed(1);
-      const limitMB = this.maxDownloadSize / (1024 * 1024);
+    const downloadFileName =
+      file.mimeType === "application/vnd.google-apps.document"
+        ? `${file.name}.docx`
+        : file.name;
+    const downloadMimeType =
+      file.mimeType === "application/vnd.google-apps.document"
+        ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        : file.mimeType;
+    const fileSize = file.size ? parseInt(file.size, 10) : undefined;
+    if (validateDocument) {
+      assertAllowedDocumentFile(downloadFileName, downloadMimeType);
+    }
+
+    if (fileSize && fileSize > maxSizeBytes) {
+      const sizeMB = (fileSize / (1024 * 1024)).toFixed(1);
+      const limitMB = maxSizeBytes / (1024 * 1024);
       throw new Error(`File too large (${sizeMB}MB). Maximum allowed: ${limitMB}MB.`);
     }
 

@@ -23,51 +23,19 @@ Stage failures are captured as audit issues so large or messy documents can stil
 
 ## Other audit layers
 
-There are two overlapping audit surfaces outside this folder:
+Sync adapters outside this folder all call the same stages via `runUnifiedAudit`:
 
-- `backend/src/api/citations/audit.ts` (`POST /api/citations/audit`)
-  - Synchronous citation audit endpoint.
-  - Performs style checks, matching, verification, duplicate detection, and scoring independently.
-  - Uses manual Supabase auth and subscription checks.
-  - Duplicates much of the pipeline logic and returns a similar but not identical `AuditReport`.
+- `backend/src/api/citations/audit.ts` (`POST /api/citations/audit`) — **deprecated**; thin wrapper, returns `pipelineReport`.
+- `backend/src/api/citations/audit.ts` (`POST /api/citations/audit/unified`) — sync unified + forensic.
+- `backend/src/api/citations/pdf-audit.ts` — GROBID extract → `runUnifiedAudit`.
+- `backend/src/api/citations/forensic-audit.ts` — pre-built pairs only (`ForensicAuditService`); not the editor path.
 
-- `backend/src/api/citations/forensic-audit.ts` (`POST /api/citations/forensic-audit`)
-  - Authenticated forensic audit endpoint.
-  - Accepts pre-built citation pairs and delegates to `ForensicAuditService`.
-  - Useful as a narrower forensic layer, but should not remain the primary editor audit flow.
+## Remaining follow-ups
 
-## Known architecture gaps
-
-1. **Duplicate audit ownership**
-   - The live editor flow and `/api/citations/audit` both compute audit results.
-   - This creates drift in extraction assumptions, scoring, issue categories, and verification status handling.
-
-2. **In-memory job storage**
-   - `pipeline.ts` stores jobs in a local `Map`.
-   - Completed jobs are lost on restart, deploy, or horizontal scaling.
-   - SSE clients cannot resume progress after a server restart.
-
-3. **No persisted evidence**
-   - Verification candidates, provider responses, semantic support, and issue snapshots are not stored.
-   - This prevents audit history, replay, manual review, and debugging.
-
-4. **Authentication is inconsistent**
-   - `/api/audit/start` relies on `authMiddleware` and passes `req.user.id`.
-   - `/api/citations/audit` performs its own Supabase token check.
-   - `/api/citations/forensic-audit` uses `authenticate` plus `checkProjectAccess`.
-   - A single audit path should centralize auth and authorization checks.
-
-5. **Verification status classification is incomplete**
-   - The pipeline treats `VERIFICATION_FAILED` as hallucination and everything else as mismatch.
-   - It does not yet distinguish provider outage, rate limits, missing DOI, books, historical sources, or weak metadata.
-
-6. **Scoring is heuristic**
-   - The current score is penalty-based and understandable, but not statistically calibrated.
-   - Future scoring should be transparent, weighted by evidence confidence, and explainable per issue.
-
-7. **Frontend report expectations are mixed**
-   - The sidebar and panels now accept both old and current verification result shapes.
-   - `src/pages/dashboard/CitationAuditReportPage.tsx` still appears to expect older report fields such as `violations`.
+1. **Horizontal scale** — in-memory Map is still the hot path; multi-instance needs sticky sessions or Redis.
+2. **Auth consolidation** — sync citation routes still do their own Supabase Bearer check.
+3. **RESOLVE depth** — Fix opens add-citation with preferred metadata; true one-click library attach can go deeper.
+4. **Statistical calibration** — score weights are explainable but not yet empirically calibrated.
 
 ## Safe migration path
 
@@ -78,51 +46,36 @@ There are two overlapping audit surfaces outside this folder:
 - Partial-failure tolerant pipeline.
 - Frontend compatibility with current backend verification results.
 
-### Phase 2 — Make the pipeline authoritative
+### Phase 2 — Make the pipeline authoritative (completed)
 
-- Keep `backend/src/audit` as the single implementation for editor audits.
-- Redirect `/api/citations/audit` to the pipeline or mark it legacy.
-- Preserve the forensic endpoint for pre-built citation pairs only.
+- Authoritative editor path: `POST /api/audit/start` + SSE progress.
+- `/api/citations/audit` is deprecated; it calls `runUnifiedAudit` (same `ALL_STAGES`) and returns the real `pipelineReport` — no fabricated verification statuses.
+- `/api/citations/audit/unified` and PDF audit are sync adapters over the same stages.
+- Forensic endpoint remains for pre-built citation pairs only.
+- Dead frontend entry points removed: `CitationAuditAdapter`, `AuditReportModal`, duplicate `(1).tsx` audit widgets.
+- Canonical UI: editor rail → `CitationAuditSidebar` → `CitationAuditReportPanel`.
 
-### Phase 3 — Persist jobs and reports, started
+### Phase 3 — Persist jobs and reports (completed)
 
-Added Prisma models and a tracked SQL reference for:
+Prisma models: `AuditJob`, `AuditReport`, `VerificationEvidence`, `IntegrityScoreSnapshot`.
 
-- `AuditJob`
-- `AuditReport`
-- `VerificationEvidence`
-- `IntegrityScoreSnapshot`
+`persistence.ts` upserts jobs without writing a scalar `report` on `AuditJob` (report JSON lives on `AuditReport`). Set `AUDIT_PERSISTENCE_ENABLED=false` to disable writes locally.
 
-Indexes cover `user_id`, `project_id`, `document_id`, `status`, and `created_at`.
+### Phase 4 — Durable progress / SSE resume (completed)
 
-The in-memory `Map` remains as a hot cache for the existing SSE flow. `persistence.ts` writes job progress, reports, verification evidence, and score snapshots in the background without blocking the pipeline if persistence is unavailable. Set `AUDIT_PERSISTENCE_ENABLED=false` to disable persistence writes during local development.
+- `resolveJobState` = memory Map → DB fallback (warms cache).
+- SSE `/progress/:id` polls via `resolveJobState` (250ms); brief miss grace for race after `/start`.
+- `GET /job/:id` returns real persisted status/progress/error/report.
+- Orphaned `RUNNING` rows after restart surface as `FAILED` with a re-run message.
+- `GET /api/audit/latest?documentId=&projectId=` for dashboard resume.
 
-### Phase 4 — Add durable progress
+### Phase 5 — Verification classification (completed)
 
-Next, SSE should read from the database first and fall back to memory for active jobs. This will allow completed jobs to survive restarts and deployments.
+Statuses include: `VERIFIED`, `NOT_FOUND`, `METADATA_MISMATCH`, `INSUFFICIENT_*`, `PROVIDER_ERROR`, `RATE_LIMITED`, `RETRACTED`, `POTENTIAL_FABRICATION`, plus legacy aliases. Provider outages never count as fabrication and carry **0** score penalty.
 
-### Phase 5 — Improve verification classification
+### Phase 6 — Explainable scoring + fix actions (completed)
 
-Classify external verification results as:
-
-- verified
-- not found
-- insufficient evidence
-- provider error
-- rate limited
-- metadata mismatch
-- potential fabrication
-
-This prevents overstating hallucination risk when the evidence is incomplete.
-
-### Phase 6 — Make scoring explainable
-
-Replace arbitrary penalties with a weighted model that reports:
-
-- source existence confidence
-- metadata match confidence
-- semantic support confidence
-- bibliography coverage
-- duplicate/format/url penalties
-
-The final score should be traceable to individual evidence items.
+- Provisional breakdown in `DB_VERIFICATION`; `SCORE_GENERATION` is final authority (folds style/URL issues).
+- Issues emit `action`: `REMOVE` | `SEARCH` | `RESOLVE`.
+- Report UI wires Fix CTAs → editor handlers (delete range / open add-citation with query).
+- Dashboard store filled on audit complete; page can also load `/api/audit/latest`.

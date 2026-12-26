@@ -1,8 +1,8 @@
 import express, { Request, Response } from "express";
-import axios from "axios";
 import logger from "../../monitoring/logger";
-import { AcademicSearchService } from "../../services/academicSearchService";
+import { AcademicSearchService, type PaperSearchOptions } from "../../services/academicSearchService";
 import { BillingGateway, BillingError } from "../../billing/BillingGateway";
+import type { PaperSort } from "../../services/paperSearch/rankPapers";
 
 const router = express.Router();
 
@@ -15,8 +15,8 @@ interface AuthenticatedRequest extends Request {
 
 /**
  * GET /api/citations/search
- * Search for papers using AcademicSearchService (Semantic Scholar -> OpenAlex)
- * Query params: q (search query)
+ * Ranked search across Semantic Scholar, OpenAlex, Crossref, PubMed, arXiv, DOAJ, and IEEE.
+ * Query params: q, enrich, yearFrom, yearTo, openAccess, sort, offset, limit, refine
  */
 router.get("/search", async (req: Request, res: Response) => {
   await handleSearch(req, res);
@@ -47,6 +47,8 @@ async function handleSearch(req: Request, res: Response) {
     // when citations are detected on editor load). These are FREE — only
     // intentional user searches (the Search button) count against quota.
     const isEnrichment = req.query.enrich === "1";
+    // Paging and filter changes of a search the user already paid for.
+    const isRefine = req.query.refine === "1" || positiveInt(req.query.offset) > 0;
 
     if (!query) {
       return res.status(400).json({
@@ -55,33 +57,33 @@ async function handleSearch(req: Request, res: Response) {
       });
     }
 
-    console.log(`Searching Academic Papers for: ${query} (enrich: ${isEnrichment})`);
+    const options = searchOptionsFromQuery(req, isEnrichment);
+    logger.info(`Searching academic papers for: ${query}`, { enrich: isEnrichment, refine: isRefine });
 
-    // Auto-enrichment bypasses the billing gate entirely — it's a background
-    // metadata fetch, not a user-initiated search. Only manual searches run
-    // through the hold → execute → confirm/release pipeline.
-    if (isEnrichment) {
+    // Auto-enrichment and later pages skip the billing gate. A new query
+    // still runs through hold → execute → confirm/release.
+    if (isEnrichment || isRefine) {
       try {
-        const papers = await AcademicSearchService.searchPapers(query);
-        return res.status(200).json({ success: true, data: papers });
+        const page = await AcademicSearchService.searchPage(query, options);
+        return res.status(200).json({ success: true, ...page, data: page.papers });
       } catch (error: any) {
-        logger.error("Error auto-enriching papers", { error: error.message });
+        logger.error("Error searching papers", { error: error.message });
         return res.status(500).json({ success: false, message: "Failed to search papers" });
       }
     }
 
-    // Manual search: run through the single billing pipeline.
     try {
-      const papers = await BillingGateway.withFeature(
+      const page = await BillingGateway.withFeature(
         userId,
         "paper_search",
         undefined,
-        () => AcademicSearchService.searchPapers(query),
+        () => AcademicSearchService.searchPage(query, options),
       );
 
       return res.status(200).json({
         success: true,
-        data: papers,
+        ...page,
+        data: page.papers,
       });
     } catch (e: any) {
       if (e instanceof BillingError) {
@@ -165,5 +167,68 @@ router.post("/legitimize", async (req: Request, res: Response) => {
     });
   }
 });
+
+function positiveInt(value: unknown): number {
+  const parsed = typeof value === "string" ? Number(value) : NaN;
+  if (!Number.isInteger(parsed) || parsed < 0) return 0;
+  return parsed;
+}
+
+function authorParam(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const author = value.replace(/\s+/g, " ").trim().slice(0, 80);
+  return author || undefined;
+}
+
+function yearParam(value: unknown): number | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1800 || parsed > 2100) return undefined;
+  return parsed;
+}
+
+function searchOptionsFromQuery(req: Request, isEnrichment: boolean): PaperSearchOptions {
+  const sortValue = typeof req.query.sort === "string" ? req.query.sort : "";
+  const sort: PaperSort | undefined = sortValue === "relevance" || sortValue === "citations" || sortValue === "year"
+    ? sortValue
+    : undefined;
+  let yearFrom = yearParam(req.query.yearFrom);
+  let yearTo = yearParam(req.query.yearTo);
+  if (yearFrom && yearTo && yearFrom > yearTo) {
+    const swap = yearFrom;
+    yearFrom = yearTo;
+    yearTo = swap;
+  }
+  const requestedLimit = positiveInt(req.query.limit);
+  return {
+    limit: requestedLimit > 0 ? Math.min(requestedLimit, 50) : (isEnrichment ? 8 : 20),
+    offset: positiveInt(req.query.offset),
+    yearFrom,
+    yearTo,
+    openAccess: req.query.openAccess === "1" || req.query.openAccess === "true",
+    author: authorParam(req.query.author),
+    sort,
+    sourcePreference: sourcePreferenceParam(req.query.prefer),
+  };
+}
+
+const SOURCE_IDS = new Set([
+  "semantic_scholar",
+  "openalex",
+  "crossref",
+  "pubmed",
+  "arxiv",
+  "doaj",
+  "ieee",
+]);
+
+function sourcePreferenceParam(value: unknown): string[] | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const ids = value
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => SOURCE_IDS.has(part));
+  return ids.length ? ids : undefined;
+}
 
 export default router;

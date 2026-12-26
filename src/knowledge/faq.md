@@ -12,7 +12,7 @@ Yes — the Free plan includes basic features with monthly limits. Plus ($5.99/m
 PDF and DOCX for documents. BibTeX and RIS for references. Export to PDF, DOCX, BibTeX, RIS.
 
 ### Is my data safe?
-Yes. We use TLS 1.3 encryption in transit, AES-256 at rest, SOC 2 Type II compliance, and quarterly penetration testing. Your documents are never shared or sold. See our Privacy Policy at colabwize.com/legal/privacy.
+ColabWize provides authentication, workspace roles, security logging, and optional two-factor authentication. We do not claim SOC 2 or ISO certification, a specific encryption standard, or regular third-party penetration testing. Documents are shared with workspace members you authorize, and relevant text may be sent to an AI provider when you request an AI feature. See our Privacy Policy at colabwize.com/legal/privacy and Security Overview at colabwize.com/legal/security.
 
 ### Does ColabWize work on mobile?
 The platform is optimized for desktop browsers. Mobile access is available but some features work best on larger screens.

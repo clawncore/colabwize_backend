@@ -2,6 +2,7 @@ import { Readable } from "stream";
 import { SupabaseStorageService } from "../supabaseStorageService";
 import { IStorageProvider, ProviderFile, ProviderUploadResult } from "./IStorageProvider";
 import { prisma } from "../../lib/prisma";
+import { EXTERNAL_FILE_PREFIX } from "../annotationService";
 
 /**
  * Supabase Storage adapter implementing the IStorageProvider interface.
@@ -13,7 +14,11 @@ export class SupabaseProvider implements IStorageProvider {
 
   async listFiles(userId: string, folderId?: string): Promise<ProviderFile[]> {
     const files = await prisma.file.findMany({
-      where: { user_id: userId, ...(folderId ? { project_id: folderId } : {}) },
+      where: {
+        user_id: userId,
+        NOT: { file_path: { startsWith: EXTERNAL_FILE_PREFIX } },
+        ...(folderId ? { project_id: folderId } : {}),
+      },
       orderBy: { uploaded_at: "desc" },
     });
     return files.map((f: any) => ({

@@ -1,6 +1,14 @@
 import express, { Request, Response } from "express";
+import { z } from "zod";
 import { AIChatService } from "../../services/aiChatService";
 import { sendJsonResponse, sendErrorResponse } from "../../lib/api-response";
+
+const saveSuggestionSchema = z.object({
+  projectId: z.string().min(1).optional(),
+  title: z.string().trim().min(1).max(80),
+  userContent: z.string().trim().min(1).max(8000),
+  assistantContent: z.string().trim().min(1).max(16000),
+});
 
 const router = express.Router();
 
@@ -85,6 +93,33 @@ router.post("/session", async (req: Request, res: Response) => {
       projectId,
       fileId,
       externalPaperId,
+    );
+    return sendJsonResponse(res, 200, session);
+  } catch (error: any) {
+    return sendErrorResponse(res, 500, "Processing failed. Please try again.");
+  }
+});
+
+/**
+ * POST /api/chat/suggestion
+ * Store one suggestion the writer chose to keep. Unsaved runs are not written.
+ */
+router.post("/suggestion", async (req: Request, res: Response) => {
+  try {
+    const userId = (req as any).user?.id;
+    if (!userId) {
+      return sendErrorResponse(res, 401, "Unauthorized");
+    }
+    const parsed = saveSuggestionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendErrorResponse(res, 400, "That suggestion could not be saved.");
+    }
+    const session = await AIChatService.saveSuggestion(
+      userId,
+      parsed.data.title,
+      parsed.data.userContent,
+      parsed.data.assistantContent,
+      parsed.data.projectId,
     );
     return sendJsonResponse(res, 200, session);
   } catch (error: any) {

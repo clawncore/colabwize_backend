@@ -78,4 +78,52 @@ References
             expect(citations[0].attrs.citationId).toBe(citations[1].attrs.citationId);
         });
     });
+
+    describe('parseDocument with HTML', () => {
+        it('preserves formatted blocks and maps IEEE citations', () => {
+            const html = `
+                <h1>Research title</h1>
+                <p style="text-align: center; line-height: 2; margin-left: 24px">
+                    Opening <strong>bold text</strong> and
+                    <span style="font-size: 18px; color: #ff0000">styled text</span> and
+                    <a href="https://example.com">a link</a>.
+                </p>
+                <h2>Methods</h2>
+                <ol><li><p>First step</p></li><li><p>Second step</p></li></ol>
+                <p>Evidence supports this claim [1].</p>
+                <h2>References</h2>
+                <p>[1] Smith, J. (2020). A useful study.</p>
+            `;
+
+            const result = CitationMappingService.parseDocument(html, 'html');
+            const title = result.content[0];
+            const opening = result.content[1];
+            const methods = result.content[2];
+            const orderedList = result.content[3];
+            const citationParagraph = result.content[4];
+            const citation = citationParagraph.content.find((node: any) => node.type === 'citation');
+            const bibliography = result.content.find((node: any) => node.type === 'bibliographyEntry');
+
+            expect(title.type).toBe('heading');
+            expect(title.attrs.level).toBe(1);
+            expect(opening.type).toBe('paragraph');
+            expect(opening.attrs).toMatchObject({ textAlign: 'center', lineHeight: '2', indent: 1 });
+            expect(opening.content.find((node: any) => node.text === 'bold text').marks).toContainEqual({ type: 'bold' });
+            expect(
+                opening.content
+                    .find((node: any) => node.text === 'styled text')
+                    .marks.find((mark: any) => mark.type === 'textStyle').attrs.fontSize,
+            ).toBe('18px');
+            expect(
+                opening.content
+                    .find((node: any) => node.text === 'a link')
+                    .marks.find((mark: any) => mark.type === 'link').attrs.href,
+            ).toBe('https://example.com');
+            expect(methods.type).toBe('heading');
+            expect(orderedList.type).toBe('orderedList');
+            expect(orderedList.content).toHaveLength(2);
+            expect(citation).toBeDefined();
+            expect(citation.attrs.citationId).toBe(bibliography.attrs.citationId);
+        });
+    });
 });

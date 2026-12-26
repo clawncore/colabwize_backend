@@ -1,5 +1,6 @@
 import express, { Request, Response } from "express";
 import { AnalyticsService } from "../../services/analyticsService";
+import { SubscriptionService } from "../../services/subscriptionService";
 import logger from "../../monitoring/logger";
 import { prisma } from "../../lib/prisma";
 
@@ -300,6 +301,54 @@ router.get("/detailed", async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       message: "Failed to get detailed analytics",
+    });
+  }
+});
+
+/**
+ * GET /api/analytics/writing-activity
+ * Session heatmap, weekday rhythm, and originality score series.
+ * The series is a Premium analytics feature. Free plans receive a lock flag only.
+ */
+router.get("/writing-activity", async (req: Request, res: Response) => {
+  try {
+    const userId = (req as any).user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const allowed = await SubscriptionService.checkFeatureAccess(
+      userId,
+      "advanced_analytics",
+    );
+
+    if (!allowed) {
+      return res.status(200).json({
+        success: true,
+        data: { locked: true },
+      });
+    }
+
+    const requestedWeeks = Number.parseInt(String(req.query.weeks ?? ""), 10);
+    const activity = await AnalyticsService.getWritingActivity(
+      userId,
+      Number.isFinite(requestedWeeks) ? requestedWeeks : undefined,
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: activity,
+    });
+  } catch (error: any) {
+    logger.error("Error getting writing activity", { error: error.message });
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to get writing activity",
     });
   }
 });

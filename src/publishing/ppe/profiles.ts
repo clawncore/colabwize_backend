@@ -24,6 +24,9 @@ export interface PublisherProfile {
   imageFormat: ImageFormat;
   allowedImageFormats: ImageFormat[];
   dpi: number;
+  targetFormat: "docx" | "latex" | "pdf";
+  /** What this journal's package contains, shown under the menu. */
+  note: string;
   requireCmyk: boolean;
   runningTitle: boolean;
   coverPage: boolean;
@@ -39,6 +42,9 @@ export interface PublisherProfileInfo {
   figurePlacement: PlacementMode;
   tablePlacement: PlacementMode;
   imageFormat: ImageFormat;
+  targetFormat: "docx" | "latex" | "pdf";
+  note: string;
+  columnLayout: 1 | 2;
 }
 
 const NEAR_HERE: PlaceholderFormatter = (_kind, displayNumber) =>
@@ -64,6 +70,8 @@ function defineProfile(p: Partial<PublisherProfile> & { id: string; label: strin
     imageFormat: "png",
     allowedImageFormats: ALL_FORMATS,
     dpi: 300,
+    targetFormat: "docx",
+    note: "Manuscript in Word. Figures and tables each get their own file.",
     requireCmyk: false,
     runningTitle: false,
     coverPage: false,
@@ -73,51 +81,147 @@ function defineProfile(p: Partial<PublisherProfile> & { id: string; label: strin
   };
 }
 
+const TIFF: ImageFormat[] = ["tiff", "pdf", "png", "jpg", "jpeg"];
+
 export const PUBLISHER_PROFILES: Record<string, PublisherProfile> = {
   generic: defineProfile({ id: "generic", label: "Generic / Custom" }),
 
   nature: defineProfile({
     id: "nature",
     label: "Nature",
-    cslStyle: "nature",
-    figurePlacement: "end",
+    figurePlacement: "separate-folder",
     tablePlacement: "separate-doc",
     imageFormat: "tiff",
-    allowedImageFormats: ["tiff", "tiff"],
-    dpi: 600,
+    allowedImageFormats: TIFF,
+    dpi: 300,
     runningTitle: true,
     coverPage: true,
     placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Each figure is its own TIFF at 300 DPI. Tables are a separate file.",
+  }),
+
+  science: defineProfile({
+    id: "science",
+    label: "Science",
+    figurePlacement: "separate-folder",
+    tablePlacement: "inline",
+    imageFormat: "tiff",
+    allowedImageFormats: TIFF,
+    dpi: 300,
+    coverPage: true,
+    placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Figures are separate TIFF files at 300 DPI. Tables stay in the manuscript.",
+  }),
+
+  cell: defineProfile({
+    id: "cell",
+    label: "Cell",
+    figurePlacement: "separate-folder",
+    tablePlacement: "inline",
+    imageFormat: "tiff",
+    allowedImageFormats: TIFF,
+    dpi: 300,
+    coverPage: true,
+    placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Figures are separate TIFF files at 300 DPI. Tables stay in the manuscript.",
+  }),
+
+  lancet: defineProfile({
+    id: "lancet",
+    label: "The Lancet",
+    figurePlacement: "separate-folder",
+    tablePlacement: "separate-doc",
+    imageFormat: "tiff",
+    allowedImageFormats: TIFF,
+    dpi: 300,
+    runningTitle: true,
+    coverPage: true,
+    placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Figures are separate TIFF files at 300 DPI. Tables are a separate file.",
+  }),
+
+  nejm: defineProfile({
+    id: "nejm",
+    label: "NEJM",
+    figurePlacement: "separate-folder",
+    tablePlacement: "inline",
+    imageFormat: "tiff",
+    allowedImageFormats: TIFF,
+    dpi: 300,
+    runningTitle: true,
+    coverPage: true,
+    placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Each figure is a separate TIFF at 300 DPI. Tables stay in the manuscript.",
+  }),
+
+  jama: defineProfile({
+    id: "jama",
+    label: "JAMA",
+    figurePlacement: "separate-folder",
+    tablePlacement: "inline",
+    imageFormat: "tiff",
+    allowedImageFormats: TIFF,
+    dpi: 300,
+    runningTitle: true,
+    coverPage: true,
+    placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Figures are separate TIFF files at 300 DPI. Tables stay in the manuscript.",
+  }),
+
+  bmj: defineProfile({
+    id: "bmj",
+    label: "BMJ",
+    figurePlacement: "separate-folder",
+    tablePlacement: "separate-doc",
+    imageFormat: "tiff",
+    allowedImageFormats: TIFF,
+    dpi: 300,
+    runningTitle: true,
+    coverPage: true,
+    placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Figures are separate TIFF files at 300 DPI. Tables are a separate file.",
+  }),
+
+  pnas: defineProfile({
+    id: "pnas",
+    label: "PNAS",
+    figurePlacement: "separate-folder",
+    tablePlacement: "inline",
+    imageFormat: "tiff",
+    allowedImageFormats: TIFF,
+    dpi: 300,
+    coverPage: true,
+    placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Figures are separate TIFF files at 300 DPI. Tables stay in the manuscript.",
+  }),
+
+  "plos-one": defineProfile({
+    id: "plos-one",
+    label: "PLOS ONE",
+    figurePlacement: "separate-folder",
+    tablePlacement: "inline",
+    imageFormat: "tiff",
+    allowedImageFormats: TIFF,
+    dpi: 300,
+    coverPage: true,
+    placeholderStyle: NEAR_HERE,
+    note: "Word manuscript. Each figure is a separate TIFF at 300 DPI. Tables stay in the manuscript.",
   }),
 
   ieee: defineProfile({
     id: "ieee",
-    label: "IEEE",
+    label: "IEEE Transactions",
     cslStyle: "ieee",
-    figurePlacement: "inline",
+    figurePlacement: "separate-folder",
     tablePlacement: "inline",
     imageFormat: "pdf",
-    allowedImageFormats: ["pdf", "pdf", "png", "jpg", "jpeg"],
+    allowedImageFormats: ["pdf", "tiff", "png", "jpg", "jpeg"],
     dpi: 600,
     columnLayout: 2,
     coverPage: true,
     placeholderStyle: PLAIN,
+    note: "Word manuscript. Figures are separate PDF files at 600 DPI. Tables stay in the manuscript.",
   }),
-
-  elsevier: defineProfile({
-    id: "elsevier",
-    label: "Elsevier",
-    cslStyle: "elsevier",
-    figurePlacement: "end",
-    tablePlacement: "inline",
-    imageFormat: "tiff",
-    allowedImageFormats: ["tiff", "tiff", "pdf", "png", "jpg", "jpeg"],
-    dpi: 300,
-    runningTitle: true,
-    placeholderStyle: NEAR_HERE,
-  }),
-
-  custom: defineProfile({ id: "custom", label: "Custom" }),
 };
 
 export function getPublisherProfile(id?: string): PublisherProfile {
@@ -134,5 +238,8 @@ export function listPublisherProfiles(): PublisherProfileInfo[] {
     figurePlacement: p.figurePlacement,
     tablePlacement: p.tablePlacement,
     imageFormat: p.imageFormat,
+    targetFormat: p.targetFormat,
+    note: p.note,
+    columnLayout: p.columnLayout,
   }));
 }

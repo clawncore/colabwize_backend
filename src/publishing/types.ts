@@ -69,4 +69,5 @@ export const MIME_TYPES: Record<OutputFormat, string> = {
   epub: "application/epub+zip",
   txt: "text/plain",
   submission: "application/zip",
+  pubrooter: "application/zip",
 };

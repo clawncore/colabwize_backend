@@ -55,7 +55,6 @@ router.get(
         });
       }
 
-      // Download the file from Supabase storage
       try {
         const fileBuffer = await SupabaseStorageService.downloadFile(
           file.file_path

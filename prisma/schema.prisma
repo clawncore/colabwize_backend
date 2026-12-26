@@ -9,9 +9,20 @@ datasource db {
 }
 
 model User {
+  orcid_connection OrcidConnection?
+  orcid_connection_states OrcidConnectionState[]
+  academic_document_reviews AcademicDocumentReview[]
+  academic_email_verification AcademicEmailVerification?
+  academic_email_challenges AcademicEmailChallenge[]
+  academic_verification_audit AcademicVerificationAudit[]
   id                    String               @id @default(uuid())
   email                 String               @unique
   full_name             String?
+  username              String?              @unique
+  username_changed_at   DateTime?
+  deletion_requested_at   DateTime?
+  deletion_scheduled_for  DateTime?
+  deletion_restore_digest String?              @unique
   phone_number          String?
   user_type             String?
   field_of_study        String?
@@ -86,6 +97,7 @@ model User {
   pdf_documents            PdfDocument[]
   collaborators            CollaboratorPresence[]
   document_versions        DocumentVersion[]
+  review_rounds            ReviewRound[]
   audit_jobs               AuditJob[]
   security_logs            SecurityLog[]
   login_history            LoginHistory[]
@@ -144,6 +156,24 @@ model User {
   @@map("users")
 }
 
+
+/// Tombstones for deleted accounts. Only a hash of the normalised email is stored, so the
+/// address cannot be used to sign up again (fraud and trial abuse) without keeping it in plain text.
+model DeletedAccount {
+  id            String   @id @default(uuid())
+  email_hash    String   @unique
+  /// "deleted" (user deleted their account) or "banned" (blocked by an admin)
+  reason        String   @default("deleted")
+  had_paid_plan Boolean  @default(false)
+  /// Kept for refunds and chargebacks after the account is gone. No names or addresses.
+  billing_customer_id String?
+  payments      Json?
+  note          String?
+  blocked_by    String?
+  deleted_at    DateTime @default(now())
+
+  @@map("deleted_accounts")
+}
 
 model Workspace {
   id            String                @id @default(uuid())
@@ -279,6 +309,11 @@ model UserSurvey {
   role                 String?
   institution          String?
   field_of_study       String?
+  research_areas       String[] @default([])
+  has_published        Boolean?
+  last_published_on    DateTime? @db.Date
+  willing_to_publish   Boolean?
+  orcid_id             String?
   primary_use_case     String?
   created_at           DateTime @default(now())
   heard_about_platform String?
@@ -494,6 +529,7 @@ model Project {
   collaborators       CollaboratorPresence[]
   share_settings      DocumentShareSettings?
   document_versions   DocumentVersion[]
+  review_rounds       ReviewRound[]
   version_schedules   VersionSchedule[]
   tasks               WorkspaceTask[] // Tasks linked to this research project
   ydoc                  Bytes?               // Hocuspocus Y.Doc binary state
@@ -502,6 +538,8 @@ model Project {
   ai_usage_audits     AIUsageAudit[]
   assignmentId         String?              @map("assignment_id")
   assignment           Assignment?          @relation("AssignmentProjects", fields: [assignmentId], references: [id])
+
+  pdf_documents          PdfDocument[]
 
   @@index([user_id])
   @@index([created_at])
@@ -894,7 +932,18 @@ model UserFeedback {
   created_at      DateTime          @default(now())
   updated_at      DateTime          @updatedAt
   resolved_at     DateTime?
+  /// Who on the team owns this item (admin email).
+  assigned_to     String?
+  first_response_at  DateTime?
+  /// True while the team owes the user a reply (new item, or the user wrote last).
+  awaiting_team  Boolean           @default(true)
+  /// Last time the team replied or changed the status. Drives the user's unread dot.
+  last_team_activity_at DateTime?
+  /// Last time the user wrote. Drives the admin "awaiting reply" queue.
+  last_user_reply_at DateTime?
+  user_seen_at    DateTime?
   comments        FeedbackComment[]
+  events          FeedbackEvent[]
   user            User?             @relation(fields: [user_id], references: [id], onDelete: Cascade)
 
   @@index([user_id])
@@ -911,6 +960,8 @@ model FeedbackComment {
   user_id     String?
   content     String
   is_internal Boolean      @default(false)
+  /// "user" or "team"
+  author_role String       @default("user")
   created_at  DateTime     @default(now())
   updated_at  DateTime     @updatedAt
   feedback    UserFeedback @relation(fields: [feedback_id], references: [id], onDelete: Cascade)
@@ -921,6 +972,24 @@ model FeedbackComment {
   @@index([is_internal])
   @@index([created_at])
   @@map("feedback_comments")
+}
+
+/// One line per status change, so the user can see how their report progressed.
+model FeedbackEvent {
+  id          String       @id @default(uuid())
+  feedback_id String
+  type        String       // "status_change"
+  from_status String?
+  to_status   String?
+  actor       String       // "team", "user" or "system"
+  actor_email String?
+  note        String?
+  created_at  DateTime     @default(now())
+  feedback    UserFeedback @relation(fields: [feedback_id], references: [id], onDelete: Cascade)
+
+  @@index([feedback_id])
+  @@index([created_at])
+  @@map("feedback_events")
 }
 
 model SupportTicket {
@@ -1512,11 +1581,15 @@ model PdfDocument {
   user_id    String
   filename   String
   status     String   @default("processing")
+  project_id String?  // Optional: the project this paper was added to (per-project paper limit)
+  source_url String?  // Where it was imported from (link or DOI); null for direct uploads
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
   user       User     @relation(fields: [user_id], references: [id])
+  project    Project? @relation(fields: [project_id], references: [id], onDelete: SetNull)
 
   @@index([user_id])
+  @@index([project_id])
   @@map("pdf_documents")
 }
 
@@ -2541,4 +2614,358 @@ model LtiRoster {
   @@unique([installationId, courseId, ltiUserId])
   @@index([installationId])
   @@map("lti_rosters")
+}
+
+model ReviewWritingReplay {
+  round_id String @id
+  sealed   String @db.Text
+  round    ReviewRound @relation(fields: [round_id], references: [id], onDelete: Cascade)
+
+  @@map("review_writing_replays")
+}
+
+model ReviewRound {
+  writing_replay ReviewWritingReplay?
+  id           String   @id @default(uuid())
+  project_id   String
+  created_by   String
+  round_number Int
+  status       String   @default("open") // open | in_review | resolved | ready
+  snapshot     Json
+  structure    Json?
+  title        String?
+  created_at   DateTime @default(now())
+  updated_at   DateTime @updatedAt
+  ready_at     DateTime?
+
+  project     Project            @relation(fields: [project_id], references: [id], onDelete: Cascade)
+  creator     User               @relation(fields: [created_by], references: [id], onDelete: Cascade)
+  passes      ReviewPass[]
+  annotations ReviewAnnotation[]
+  sessions    ReviewSession[]
+  analytics   ReviewAnalytics?
+  audit_logs  ReviewAuditLog[]
+
+  @@unique([project_id, round_number])
+  @@index([project_id])
+  @@index([created_by])
+  @@index([status])
+  @@map("review_rounds")
+}
+
+model ReviewPass {
+  login_challenges ReviewerLogin[]
+  source_pass_id String?
+  draft Json?
+  draft_version Int @default(0)
+  submitted_at DateTime?
+  sealed_proof String? @db.Text
+  source ReviewPass? @relation("SharedProof", fields: [source_pass_id], references: [id], onDelete: Cascade)
+  draft_replies ReviewReply[]
+  desk_messages ReviewDeskMessage[]
+  shares ReviewPass[] @relation("SharedProof")
+  @@index([source_pass_id])
+  id              String    @id @default(uuid())
+  round_id        String
+  label           String?
+  code_hash       String
+  code_salt       String
+  expires_at      DateTime?
+  revoked_at      DateTime?
+  failed_attempts Int       @default(0)
+  locked_until    DateTime?
+  created_at      DateTime  @default(now())
+  used_at         DateTime?
+  used_by_ip      String?
+  used_by_user_agent String?
+  reminder_sent   Boolean @default(false)
+
+  round      ReviewRound      @relation(fields: [round_id], references: [id], onDelete: Cascade)
+  sessions   ReviewSession[]
+  audit_logs ReviewAuditLog[]
+
+  @@index([round_id])
+  @@map("review_passes")
+}
+
+model ReviewDeskMessage {
+  id          String   @id @default(uuid())
+  pass_id     String
+  author      String
+  author_name String
+  body        String   @db.Text
+  created_at  DateTime @default(now())
+
+  pass ReviewPass @relation(fields: [pass_id], references: [id], onDelete: Cascade)
+
+  @@index([pass_id, created_at, id])
+  @@map("review_desk_messages")
+}
+
+model ReviewSession {
+  supervisor_identity SupervisorSession?
+  id            String    @id @default(uuid())
+  pass_id       String
+  round_id      String
+  reviewer_name String
+  started_at    DateTime  @default(now())
+  last_seen_at  DateTime  @default(now())
+  submitted_at  DateTime?
+  user_agent    String?
+
+  pass        ReviewPass         @relation(fields: [pass_id], references: [id], onDelete: Cascade)
+  round       ReviewRound        @relation(fields: [round_id], references: [id], onDelete: Cascade)
+  annotations ReviewAnnotation[]
+
+  @@index([pass_id])
+  @@index([round_id])
+  @@map("review_sessions")
+}
+
+model ReviewReply {
+  id String @id @default(uuid())
+  annotation_id String?
+  pass_id String?
+  draft_id String?
+  pass ReviewPass? @relation(fields: [pass_id], references: [id], onDelete: Cascade)
+  @@index([pass_id, draft_id])
+  author String
+  body String @db.Text
+  created_at DateTime @default(now())
+  annotation ReviewAnnotation? @relation(fields: [annotation_id], references: [id], onDelete: Cascade)
+  @@index([annotation_id])
+  @@map("review_replies")
+}
+
+model ReviewAnnotation {
+  replies ReviewReply[]
+  id               String    @id @default(uuid())
+  round_id         String
+  session_id       String
+  type             String
+  tag              String?
+  anchor           Json
+  comment          String?   @db.Text
+  replacement_text String?   @db.Text
+  status           String    @default("pending") // pending | accepted | rejected
+  resolved_at      DateTime?
+  resolved_by      String?
+  created_at       DateTime  @default(now())
+
+  round   ReviewRound   @relation(fields: [round_id], references: [id], onDelete: Cascade)
+  session ReviewSession @relation(fields: [session_id], references: [id], onDelete: Cascade)
+
+  @@index([round_id])
+  @@index([session_id])
+  @@index([status])
+  @@map("review_annotations")
+}
+
+model ReviewAnalytics {
+  stamps Int @default(0)
+  id           String   @id @default(uuid())
+  round_id     String   @unique
+  strikeouts   Int      @default(0)
+  highlights   Int      @default(0)
+  replacements Int      @default(0)
+  notes        Int      @default(0)
+  pending      Int      @default(0)
+  accepted     Int      @default(0)
+  rejected     Int      @default(0)
+  submissions  Int      @default(0)
+  updated_at   DateTime @updatedAt
+
+  round ReviewRound @relation(fields: [round_id], references: [id], onDelete: Cascade)
+
+  @@map("review_analytics")
+}
+
+model ReviewAuditLog {
+  id        String   @id @default(uuid())
+  round_id  String
+  pass_id   String?
+  action    String   // send | access | submit | resolve | revoke | remind
+  actor_id  String?  // user id or reviewer email
+  actor_ip  String?
+  actor_ua  String?
+  metadata  Json?
+  created_at DateTime @default(now())
+
+  round ReviewRound @relation(fields: [round_id], references: [id], onDelete: Cascade)
+  pass  ReviewPass? @relation(fields: [pass_id], references: [id], onDelete: SetNull)
+
+  @@index([round_id])
+  @@index([pass_id])
+  @@index([action])
+  @@index([created_at])
+  @@map("review_audit_logs")
+}
+
+model SupervisorProfile {
+  id String @id @default(uuid())
+  email String @unique
+  name String
+  institution String?
+  experience String?
+  updates Boolean @default(false)
+  onboarded_at DateTime?
+  verified_at DateTime @default(now())
+  sessions SupervisorSession[]
+  @@map("supervisor_profiles")
+}
+
+model SupervisorSession {
+  session_id String @id
+  profile_id String
+  session ReviewSession @relation(fields: [session_id], references: [id], onDelete: Cascade)
+  profile SupervisorProfile @relation(fields: [profile_id], references: [id], onDelete: Cascade)
+  @@index([profile_id])
+  @@map("supervisor_sessions")
+}
+
+model ReviewerLogin {
+  id String @id @default(uuid())
+  pass_id String
+  email String
+  name String?
+  digest String
+  attempts Int @default(0)
+  expires_at DateTime
+  pass ReviewPass @relation(fields: [pass_id], references: [id], onDelete: Cascade)
+  @@unique([pass_id, email])
+  @@index([expires_at])
+  @@map("reviewer_logins")
+}
+
+/// Verified institutional mailbox credentials.
+model AcademicEmailVerification {
+  user_id          String   @id
+  academic_email   String   @unique
+  institution_name String
+  country_code     String   @db.Char(2)
+  verified_at      DateTime @default(now()) @db.Timestamptz
+  expires_at       DateTime @db.Timestamptz
+  user             User     @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("academic_email_verifications")
+}
+
+model AcademicDomain {
+  domain           String @id
+  institution_name String
+  country_code     String @db.Char(2)
+
+  @@map("academic_domains")
+}
+
+model AcademicEmailChallenge {
+  id          String    @id @db.Uuid
+  user_id     String
+  email_key   String
+  otp_digest  String
+  created_at  DateTime  @default(now()) @db.Timestamptz
+  expires_at  DateTime  @db.Timestamptz
+  attempts    Int       @default(0)
+  consumed_at DateTime? @db.Timestamptz
+  user        User      @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([user_id, created_at(sort: Desc)], map: "academic_challenges_user_time")
+  @@index([email_key, created_at(sort: Desc)], map: "academic_challenges_email_time")
+  @@map("academic_email_challenges")
+}
+
+model AcademicVerificationAudit {
+  id         BigInt   @id @default(autoincrement())
+  user_id    String
+  action     String
+  created_at DateTime @default(now()) @db.Timestamptz
+  user       User     @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("academic_verification_audit")
+}
+
+model AcademicDocumentReview {
+  id                    String   @id @db.Uuid
+  user_id               String
+  claimed_name          String
+  institution_name      String
+  document_kind         String
+  status                String   @default("PENDING_REVIEW")
+  created_at            DateTime @default(now()) @db.Timestamptz
+  review_deadline       DateTime @default(dbgenerated("(now() + '7 days'::interval)")) @db.Timestamptz
+  decided_at            DateTime? @db.Timestamptz
+  enrollment_expires_at DateTime? @db.Timestamptz
+  decided_by            String?
+  user                  User     @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  evidence              AcademicDocumentEvidence?
+
+  @@index([user_id, created_at(sort: Desc)], map: "academic_document_reviews_user_time")
+  @@index([status, review_deadline], map: "academic_document_reviews_queue")
+  @@map("academic_document_reviews")
+}
+
+model AcademicDocumentEvidence {
+  review_id  String @id @db.Uuid
+  mime_type  String
+  ciphertext Bytes
+  review     AcademicDocumentReview @relation(fields: [review_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("academic_document_evidence")
+}
+
+model OrcidConnectionState {
+  state_hash   String   @id
+  browser_hash String
+  user_id      String
+  expires_at   DateTime @db.Timestamptz
+  user         User     @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([expires_at], map: "orcid_connection_states_expiry")
+  @@map("orcid_connection_states")
+}
+
+model OrcidConnection {
+  user_id      String   @id
+  orcid_id     String
+  environment  String
+  connected_at DateTime @default(now()) @db.Timestamptz
+  user         User     @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([environment, orcid_id])
+  @@map("orcid_connections")
+}
+
+model AdminEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  eventType String   @map("event_type") @db.VarChar(50)
+  severity  String   @db.VarChar(20)
+  title     String   @db.VarChar(255)
+  metadata  Json     @default("{}")
+  isRead    Boolean  @default(false) @map("is_read")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([createdAt(sort: Desc)], map: "idx_admin_events_created")
+  @@map("admin_events")
+}
+
+model AdminLoginChallenge {
+  id           String    @id @default(uuid()) @db.Uuid
+  sessionToken String    @unique @map("session_token") @db.VarChar(255)
+  ipAddress    String?   @map("ip_address") @db.VarChar(45)
+  userAgent    String?   @map("user_agent")
+  locationHint String?   @map("location_hint") @db.VarChar(100)
+  status       String    @default("PENDING") @db.VarChar(20)
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("admin_login_challenges")
+}
+
+model AdminDevice {
+  id         String   @id @default(uuid()) @db.Uuid
+  deviceName String   @default("Admin S24") @map("device_name") @db.VarChar(100)
+  fcmToken   String   @unique @map("fcm_token")
+  lastActive DateTime @default(now()) @map("last_active") @db.Timestamptz
+
+  @@map("admin_devices")
 }

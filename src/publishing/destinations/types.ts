@@ -22,7 +22,9 @@ export type Destination =
   | "box"
   | "overleaf"
   | "github"
-  | "zenodo";
+  | "zenodo"
+  | "zotero"
+  | "mendeley";
 
 /** Context handed to an adapter when pushing an artifact. */
 export interface DestinationPushContext {
@@ -35,6 +37,8 @@ export interface DestinationPushContext {
   getBytes: () => Promise<Buffer>;
   /** URL of the artifact already stored by the ArtifactStore (used by local). */
   artifactUrl: string;
+  title?: string;
+  author?: string;
 }
 
 export interface DestinationResult {

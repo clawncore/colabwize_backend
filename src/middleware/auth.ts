@@ -1,5 +1,6 @@
 import { getSupabaseAdminClient, getSupabaseUrl, getSupabaseAnonKey } from "../lib/supabase/client";
 import axios from "axios";
+import { isAccountLocked } from "../services/accountDeletion";
 import {
   Request as ExpressRequest,
   Response as ExpressResponse,
@@ -100,8 +101,16 @@ export async function authenticateExpressRequest(
         return;
       }
 
+      if (await isAccountLocked(user.id)) {
+        res.status(403).json({
+          success: false,
+          code: "ACCOUNT_LOCKED",
+          message: "This account is locked or scheduled for deletion.",
+        });
+        return;
+      }
+
       // Success - Attach User
-      console.log("Auth Success for user:", user.id);
       (req as any).user = user;
       next();
 

@@ -1,4 +1,4 @@
-import { streamText, tool } from "ai";
+import { stepCountIs, streamText, tool } from "ai";
 import { BillingGateway, BillingError } from "../billing/BillingGateway";
 import { createOpenAI } from "@ai-sdk/openai";
 import { config } from "../config/env";
@@ -8,6 +8,12 @@ import { SubscriptionService } from "./subscriptionService";
 import { AcademicSearchService } from "./academicSearchService";
 import { SearchService } from "./searchService";
 import { z } from "zod";
+import {
+  PDF_ANNOTATION_LIMIT,
+  PDF_EXCERPT_CHARS,
+  pdfReaderContext,
+  type PdfViewerState,
+} from "./pdfReaderContext";
 
 interface ChatContext {
   documentContent: string;
@@ -20,6 +26,8 @@ interface ChatContext {
   projectSources?: any[]; // Added for library context
   pdfAnnotations?: any[]; // For PDF Annotator context
   isPdfAnnotator?: boolean;
+  /** What the PDF reader is showing when the user asks. */
+  pdfViewer?: PdfViewerState;
   // Document Context Loader Fields
   documentType?: string;
   academicLevel?: string;
@@ -29,9 +37,17 @@ interface ChatContext {
   // backend runs SearchService.webSearch and injects the live results into the
   // AI context so it can cite current sources. Bills 1 ai_web_search unit.
   webSearchEnabled?: boolean;
+  /** research finds and links sources, plan lists next steps, agent runs one accepted suggestion. */
+  integrityMode?: "research" | "plan" | "agent";
+  /** OpenAI model id from the chat allowlist. */
+  model?: string;
 }
 
 import { prisma } from "../lib/prisma";
+import {
+  MANUSCRIPT_EXCERPT_CHARS,
+  plainExcerpt,
+} from "./manuscriptExcerpt";
 
 export class AIChatService {
   private static readonly SYSTEM_PROMPT = `
@@ -203,6 +219,32 @@ Claim Type: ${input.claimType}
   /**
    * Create a new chat session
    */
+  static async saveSuggestion(
+    userId: string,
+    title: string,
+    userContent: string,
+    assistantContent: string,
+    projectId?: string,
+  ) {
+    return prisma.chatSession.create({
+      data: {
+        user_id: userId,
+        project_id: projectId,
+        title: title.slice(0, 80),
+        messages: {
+          create: [
+            { role: "user", content: userContent.slice(0, 8000), project_id: projectId },
+            {
+              role: "assistant",
+              content: assistantContent.slice(0, 16000),
+              project_id: projectId,
+            },
+          ],
+        },
+      },
+    });
+  }
+
   static async createSession(
     userId: string,
     projectId?: string,
@@ -236,6 +278,8 @@ Claim Type: ${input.claimType}
     if (filters?.fileId) where.file_id = filters.fileId;
     if (filters?.externalPaperId)
       where.external_paper_id = filters.externalPaperId;
+    // PDF chats create a session before the first answer; one that never got an answer is not a conversation.
+    if (filters?.fileId) where.messages = { some: {} };
 
     return prisma.chatSession.findMany({
       where,
@@ -294,6 +338,42 @@ Claim Type: ${input.claimType}
   /**
    * Get chat history for a session
    */
+  /**
+   * Save one question and its answer to a session the user owns, so the conversation is
+   * there when they come back. The first question becomes the session title.
+   * Never throws: a failed save must not lose the answer.
+   */
+  static async appendExchange(
+    sessionId: string,
+    userId: string,
+    userContent: string,
+    assistantContent: string,
+  ): Promise<void> {
+    try {
+      const session = await prisma.chatSession.findFirst({
+        where: { id: sessionId, user_id: userId },
+        select: { id: true, title: true, project_id: true, _count: { select: { messages: true } } },
+      });
+      if (!session) return;
+      const untitled = !session.title || session.title === "New Research Chat" || session.title === "New Chat";
+      const title = userContent.replace(/\s+/g, " ").trim().slice(0, 80);
+      await prisma.$transaction([
+        prisma.chatMessage.createMany({
+          data: [
+            { session_id: session.id, project_id: session.project_id, role: "user", content: userContent.slice(0, 8000) },
+            { session_id: session.id, project_id: session.project_id, role: "assistant", content: assistantContent.slice(0, 16000) },
+          ],
+        }),
+        prisma.chatSession.update({
+          where: { id: session.id },
+          data: untitled && session._count.messages === 0 && title ? { title, updated_at: new Date() } : { updated_at: new Date() },
+        }),
+      ]);
+    } catch (error: any) {
+      logger.error("Failed to save chat exchange", { sessionId, error: error.message });
+    }
+  }
+
   static async getSessionHistory(sessionId: string, userId: string) {
     // Verify ownership
     const session = await prisma.chatSession.findUnique({
@@ -325,6 +405,21 @@ Claim Type: ${input.claimType}
     let billingEventId: string | null = null;
 
     try {
+      const bounded = boundAiChatPayload(messages, context);
+      messages = bounded.messages;
+      context = bounded.context;
+
+      if (isLockedPremiumModel(context.model)) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            code: "FEATURE_NOT_ALLOWED",
+            message: "That model is a premium feature and stays locked.",
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
       // Check API Key
       const apiKey = await SecretsService.getOpenAiApiKey();
       if (!apiKey && !config.openai?.apiKey) {
@@ -386,71 +481,47 @@ Discipline: ${context.discipline || "Unknown"}
 [DOCUMENT CONTENT]
 Title: ${context.projectTitle || "Untitled"}
 Description: ${context.projectDescription || "No description"}
-Excerpt (around cursor): "${context.selectedText || context.documentContent.slice(0, 2000)
-        }..."
+${context.selectedText ? `Selected passage:\n${context.selectedText}\n` : ""}
+Paper excerpt:
+${context.documentContent || "(The editor has no text yet.)"}
 [END DOCUMENT CONTEXT]
 `;
 
-      // --- WEB SEARCH (user-opt-in) ---
-      // When the user toggles Web Search ON for this message, run a real web
-      // search and inject the live results into the AI context. This is a
-      // separate hold (ai_web_search) from the ai_chat hold above. Failures
-      // here never block the chat — we release the hold and continue without
-      // web results, surfacing the issue to the frontend via a response header.
+      // Web search bills once, inside SearchService. Failures never block the reply.
       let webSearchStatus: "ok" | "failed" | "skipped" = "skipped";
       let webSearchMessage = "";
       if (context.webSearchEnabled && messages.length > 0) {
         const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
         const query = lastUserMsg && typeof lastUserMsg.content === "string"
-          ? lastUserMsg.content.trim()
+          ? searchQueryFromMessage(lastUserMsg.content)
           : "";
 
         if (query) {
-          let webBillingEventId: string | null = null;
           try {
-            const hold = await BillingGateway.hold(userId, "ai_web_search");
-            webBillingEventId = hold.eventId;
-          } catch (billingErr: any) {
-            // Limit reached on web search quota — release nothing (no hold was
-            // written), flag as failed, continue without web results.
-            webSearchStatus = "failed";
-            webSearchMessage = billingErr.message || "Web search limit reached";
-            logger.info("Web search hold skipped (limit reached)", { userId, message: webSearchMessage });
-          }
+            const webResults = await SearchService.webSearch(userId, query, 5);
+            webSearchStatus = "ok";
 
-          if (webBillingEventId) {
-            try {
-              const webResults = await SearchService.webSearch(userId, query, 5);
-              // Confirm now that the search succeeded; the results are appended
-              // to contextMessage below.
-              await BillingGateway.confirm(webBillingEventId);
-              webSearchStatus = "ok";
-
-              if (webResults.length > 0) {
-                const resultsBlock = webResults
-                  .map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}\n   ${r.snippet}`)
-                  .join("\n\n");
-                contextMessage += `
+            if (webResults.length > 0) {
+              const resultsBlock = webResults
+                .map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}\n   ${r.snippet}`)
+                .join("\n\n");
+              contextMessage += `
 [WEB SEARCH RESULTS]
-The following live web results were found for the user's query. You MAY cite these sources when relevant. Always include the URL when citing.
+Live web results for the claim. Include the URL when you use one. Do not write the student's paragraph.
 ${resultsBlock}
 [END WEB SEARCH RESULTS]
 `;
-              } else {
-                contextMessage += `
+            } else {
+              contextMessage += `
 [WEB SEARCH RESULTS]
 A web search was performed but returned no results.
 [END WEB SEARCH RESULTS]
 `;
-              }
-            } catch (searchErr: any) {
-              if (webBillingEventId) {
-                await BillingGateway.release(webBillingEventId, searchErr.message);
-              }
-              webSearchStatus = "failed";
-              webSearchMessage = searchErr.message || "Web search failed";
-              logger.warn("Web search failed, continuing without results", { userId, error: searchErr.message });
             }
+          } catch (searchErr: any) {
+            webSearchStatus = "failed";
+            webSearchMessage = searchErr.message || "Web search failed";
+            logger.warn("Web search failed, continuing without results", { userId, error: searchErr.message });
           }
         }
       }
@@ -458,14 +529,17 @@ A web search was performed but returned no results.
 
       // Add project source library context
       if (context.projectSources && context.projectSources.length > 0) {
-        const sourcesSummary = context.projectSources.map((s: any) => `- ${s.title} (${s.authors?.map((a: any) => a.name).join(", ") || "Unknown User"}, ${s.year || "n.d."})`).join("\n");
+        const sourcesSummary = context.projectSources
+          .map((s: { title?: string; authors?: Array<{ name?: string }>; year?: string | number; abstract?: string }) => {
+            const authors = s.authors?.map((a) => a.name).filter(Boolean).join(", ") || "Unknown";
+            const abstract = s.abstract ? `\n  ${s.abstract}` : "";
+            return `- ${s.title || "Untitled"} (${authors}, ${s.year || "n.d."})${abstract}`;
+          })
+          .join("\n");
         contextMessage += `
 [USER LIBRARY CONTEXT]
 The user has the following sources in their library. You should prioritize these when answering questions about "what these sources say":
 ${sourcesSummary}
-
-Full metadata for top 5 sources (for reference):
-${JSON.stringify(context.projectSources.slice(0, 5), null, 2)}
 [END USER LIBRARY CONTEXT]
 `;
       }
@@ -524,21 +598,8 @@ ${JSON.stringify(context.citationSuggestions, null, 2)}
 `;
       }
 
-      // Add PDF Annotations context
-      if (context.isPdfAnnotator && context.pdfAnnotations && context.pdfAnnotations.length > 0) {
-        const annotationsSummary = context.pdfAnnotations
-          .map((ann: any) => `- [${ann.type.toUpperCase()}] on Page ${ann.coordinates?.page}: "${ann.content || "No content"}"`)
-          .join("\n");
-        
-        contextMessage += `
-[PDF ANNOTATOR CONTEXT]
-The user is viewing a PDF document and has made the following annotations. You should be aware of these when providing insights:
-${annotationsSummary}
-
-Full annotation data for context:
-${JSON.stringify(context.pdfAnnotations.slice(0, 15), null, 2)}
-[END PDF ANNOTATOR CONTEXT]
-`;
+      if (context.isPdfAnnotator) {
+        contextMessage += pdfReaderContext(context);
       }
 
       const coreMessages = messages.map((m: any) => ({
@@ -547,11 +608,13 @@ ${JSON.stringify(context.pdfAnnotations.slice(0, 15), null, 2)}
       }));
 
       // Log request details for debugging
+      const modelId = resolveChatModel(context.model);
       logger.info(
-        `Starting streamText with model gpt-4o-mini, messages: ${coreMessages.length}`
+        `Starting streamText with model ${modelId}, mode ${context.integrityMode || "agent"}, messages: ${coreMessages.length}`
       );
 
-      const enhancedSystemPrompt = this.SYSTEM_PROMPT + contextMessage;
+      const enhancedSystemPrompt =
+        this.SYSTEM_PROMPT + "\n" + modeInstruction(context.integrityMode) + contextMessage;
 
       const searchParams = z.object({
         query: z.string().describe('The search query for academic papers'),
@@ -560,9 +623,10 @@ ${JSON.stringify(context.pdfAnnotations.slice(0, 15), null, 2)}
       try {
         const openaiProvider = createOpenAI({ apiKey: apiKey || undefined });
         const result = await streamText({
-          model: openaiProvider("gpt-4o-mini"),
+          model: openaiProvider(modelId),
           system: enhancedSystemPrompt,
           messages: coreMessages,
+          stopWhen: stepCountIs(4),
           temperature: 0.3, // Lower temperature for more consistent, factual explanations
           tools: {
             searchExternalSources: {
@@ -790,6 +854,97 @@ ${documentContent.slice(0, 50000)} // Truncate to safety limit
 
     return result.toTextStreamResponse();
   }
+}
+
+const CHAT_MODEL_IDS = new Set(["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"]);
+const LOCKED_PREMIUM_MODELS = new Set([
+  "grok-4.7",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
+  "claude-opus-5.5",
+  "claude-sonnet-5.5",
+  "gemini-4",
+]);
+
+function isLockedPremiumModel(requested?: string): boolean {
+  return !!requested && LOCKED_PREMIUM_MODELS.has(requested);
+}
+
+function resolveChatModel(requested?: string): string {
+  return requested && CHAT_MODEL_IDS.has(requested) ? requested : "gpt-4o-mini";
+}
+
+function modeInstruction(mode?: string): string {
+  if (mode === "research") {
+    return `MODE: RESEARCH
+Find and link sources for the claim. Call searchExternalSources. Use the library and the web results when they are present. Every paper needs a title and a URL. Do not write or rewrite the student's text.`;
+  }
+  if (mode === "plan") {
+    return `MODE: PLAN
+Return a short ordered plan of citation and evidence steps. Do not draft sentences for the paper.`;
+  }
+  return `MODE: AGENT
+Carry out the accepted suggestion in one reply. Say whether a citation is needed, name linked sources, and include web links when web results are present. Do not write the student's paragraph.`;
+}
+
+function searchQueryFromMessage(content: string): string {
+  const quoted = content.match(/"([^"]{12,300})"/);
+  const raw = (quoted?.[1] || content).replace(/\s+/g, " ").trim();
+  return raw.slice(0, 240);
+}
+
+const CHAT_HISTORY_LIMIT = 12;
+const CHAT_MESSAGE_CHARS = 8000;
+const SELECTED_PASSAGE_CHARS = 4000;
+
+function slimSource(source: {
+  title?: string;
+  year?: string | number;
+  authors?: unknown;
+  abstract?: string;
+}) {
+  return {
+    title: source.title,
+    year: source.year,
+    authors: source.authors,
+    abstract:
+      typeof source.abstract === "string"
+        ? source.abstract.slice(0, 400)
+        : undefined,
+  };
+}
+
+/** Keep the model, the credit count, and stored history on the excerpt, not the manuscript. */
+function boundAiChatPayload(messages: any[], context: ChatContext) {
+  const boundedMessages = (Array.isArray(messages) ? messages : [])
+    .slice(-CHAT_HISTORY_LIMIT)
+    .map((message) => ({
+      ...message,
+      content:
+        typeof message?.content === "string"
+          ? message.content.slice(0, CHAT_MESSAGE_CHARS)
+          : message?.content,
+    }));
+
+  const sources = Array.isArray(context?.projectSources)
+    ? context.projectSources.slice(0, 8).map((source) => slimSource(source))
+    : context?.projectSources;
+
+  return {
+    messages: boundedMessages,
+    context: {
+      ...context,
+      documentContent: plainExcerpt(
+        context?.documentContent,
+        context?.isPdfAnnotator ? PDF_EXCERPT_CHARS : MANUSCRIPT_EXCERPT_CHARS,
+      ),
+      pdfAnnotations: Array.isArray(context?.pdfAnnotations)
+        ? context.pdfAnnotations.slice(0, PDF_ANNOTATION_LIMIT)
+        : undefined,
+      selectedText: (context?.selectedText || "").slice(0, SELECTED_PASSAGE_CHARS),
+      projectSources: sources,
+    },
+  };
 }
 
 // Approximate input word count for credit cost. Output words are only known

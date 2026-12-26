@@ -3,6 +3,7 @@ import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import logger from "../monitoring/logger";
 import crypto from "crypto";
 import { SecretsService } from "./secrets-service";
+import { mediaUrlForKey, R2Storage } from "./r2Storage";
 
 const BUCKET_NAME = "uploads";
 
@@ -68,16 +69,21 @@ export class ImageUploadService {
         mimeType: string
     ): Promise<string> {
         try {
-            await this.ensureBucket();
-            const client = await this.getClient();
-
-            // Generate unique filename
             const extension = mimeType.split("/")[1];
             const imageId = crypto.randomUUID();
             const filePath = `${userId}/${projectId}/${imageId}.${extension}`;
 
-            // Upload to Supabase
-            const { data, error } = await client.storage
+            if (R2Storage.enabled()) {
+                await R2Storage.put(filePath, buffer, mimeType);
+                const url = mediaUrlForKey(filePath);
+                logger.info("Image uploaded to R2", { userId, projectId, filePath });
+                return url;
+            }
+
+            await this.ensureBucket();
+            const client = await this.getClient();
+
+            const { error } = await client.storage
                 .from(BUCKET_NAME)
                 .upload(filePath, buffer, {
                     contentType: mimeType,
@@ -89,7 +95,6 @@ export class ImageUploadService {
                 throw error;
             }
 
-            // Get public URL
             const { data: urlData } = client.storage
                 .from(BUCKET_NAME)
                 .getPublicUrl(filePath);
@@ -113,18 +118,16 @@ export class ImageUploadService {
      */
     static async deleteImage(imagePathOrUrl: string, userId: string): Promise<void> {
         try {
-            await this.ensureBucket();
-            const client = await this.getClient();
-
-            // Extract relative path from URL if needed
-            // Expected format: bucket_url/object/public/uploads/userId/projectId/filename
-            // Or just userId/projectId/filename
             let relativePath = imagePathOrUrl;
 
-            if (imagePathOrUrl.startsWith("http")) {
+            if (imagePathOrUrl.includes("/api/media/")) {
+                relativePath = decodeURIComponent(
+                    imagePathOrUrl.split("/api/media/")[1].split("?")[0],
+                );
+            } else if (imagePathOrUrl.startsWith("http")) {
                 const parts = imagePathOrUrl.split(`${BUCKET_NAME}/`);
                 if (parts.length > 1) {
-                    relativePath = parts[1]; // Get path after bucket name
+                    relativePath = parts[1];
                 }
             }
 
@@ -137,13 +140,21 @@ export class ImageUploadService {
                 throw new Error("Unauthorized access to image resource");
             }
 
-            const { error } = await client.storage
-                .from(BUCKET_NAME)
-                .remove([relativePath]);
+            const removedFromR2 = R2Storage.enabled()
+                ? await R2Storage.delete(relativePath)
+                : false;
 
-            if (error) {
-                logger.error("Supabase deletion failed", { error, relativePath });
-                throw error;
+            if (!removedFromR2) {
+                await this.ensureBucket();
+                const client = await this.getClient();
+                const { error } = await client.storage
+                    .from(BUCKET_NAME)
+                    .remove([relativePath]);
+
+                if (error) {
+                    logger.error("Supabase deletion failed", { error, relativePath });
+                    throw error;
+                }
             }
 
             logger.info("Image deleted successfully", {

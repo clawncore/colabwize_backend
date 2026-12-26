@@ -1,6 +1,8 @@
 import axios from "axios";
 import logger from "../monitoring/logger";
 import { AcademicPaper } from "./semanticScholarService";
+import { normalizeDoi } from "./paperSearch/doi";
+import { peerReviewedFromPubMed } from "./paperSearch/reviewStatus";
 
 export class PubmedService {
     /**
@@ -16,7 +18,7 @@ export class PubmedService {
                     retmax: limit,
                     retmode: "json",
                 },
-                timeout: 10000,
+                timeout: 8000,
             });
 
             const ids = searchResponse.data?.esearchresult?.idlist || [];
@@ -29,7 +31,7 @@ export class PubmedService {
                     id: ids.join(","),
                     retmode: "xml",
                 },
-                timeout: 10000,
+                timeout: 8000,
             });
 
             const xmlText = fetchResponse.data;
@@ -48,11 +50,15 @@ export class PubmedService {
         const abstract = entry.match(/<AbstractText>([\s\S]*?)<\/AbstractText>/)?.[1]?.trim() || "";
         const pmid = entry.match(/<PMID[^>]*>([\s\S]*?)<\/PMID>/)?.[1]?.trim() || "";
 
-        const yearMatch = entry.match(/<Year>(\d{4})<\/Year>/);
-        const year = yearMatch ? parseInt(yearMatch[1]) : new Date().getFullYear();
+        const yearMatch = entry.match(/<PubDate>[\s\S]*?<Year>(\d{4})<\/Year>/) || entry.match(/<Year>(\d{4})<\/Year>/);
+        const year = yearMatch ? parseInt(yearMatch[1], 10) : 0;
 
-        const journalMatch = entry.match(/<Title>([\s\S]*?)<\/Title>/);
+        const journalMatch = entry.match(/<Journal>[\s\S]*?<Title>([\s\S]*?)<\/Title>/);
         const venue = journalMatch ? journalMatch[1].trim() : undefined;
+        const doi = normalizeDoi(entry.match(/<ArticleId IdType="doi">([\s\S]*?)<\/ArticleId>/i)?.[1]) ?? undefined;
+        const publicationTypes = [...entry.matchAll(/<PublicationType[^>]*>([\s\S]*?)<\/PublicationType>/g)].map((match) =>
+            match[1].replace(/<[^>]+>/g, "").trim(),
+        );
 
         // Extract authors
         const authorMatches = entry.matchAll(/<LastName>([\s\S]*?)<\/LastName>[\s\S]*?<ForeName>([\s\S]*?)<\/ForeName>/g);
@@ -61,12 +67,15 @@ export class PubmedService {
         return {
             id: pmid,
             title: title.replace(/<[^>]*>?/gm, ""),
-            authors: authors.slice(0, 5),
+            authors: authors.slice(0, 25),
             year: year,
             abstract: abstract.replace(/<[^>]*>?/gm, ""),
             url: `https://pubmed.ncbi.nlm.nih.gov/${pmid}/`,
             citationCount: 0,
             venue: venue,
+            doi,
+            publicationTypes,
+            peerReviewed: peerReviewedFromPubMed(publicationTypes),
             source: "pubmed"
         };
     }

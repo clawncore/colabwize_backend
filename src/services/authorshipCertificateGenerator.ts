@@ -8,6 +8,8 @@ import path from "node:path";
 
 export interface CertificateOptions {
   projectId: string;
+  certificateId?: string;
+  revisionSha256?: string;
   userId: string;
   userName: string;
   projectTitle: string;
@@ -79,7 +81,7 @@ export class AuthorshipCertificateGenerator {
     stats: any,
     qrCodeDataUrl: string | null
   ): Promise<string> {
-    const certificateId = `COLABWIZE-${options.projectId.substring(0, 8).toUpperCase()}`;
+    const certificateId = options.certificateId || `COLABWIZE-${options.projectId.substring(0, 8).toUpperCase()}`;
     const issueDate = new Date().toLocaleDateString("en-US", {
       year: "numeric",
       month: "long",
@@ -88,25 +90,29 @@ export class AuthorshipCertificateGenerator {
 
     const certificateTitle = "Certificate of Authorship and Academic Integrity";
     const confidenceReport = options.confidenceReport;
-    const reliabilityLabel = confidenceReport?.overallReliability.label || "Insufficient";
+    const reliability = confidenceReport?.overallReliability.label;
+    const reliabilityLabel = !reliability || reliability === "Insufficient" ? "Insufficient evidence" : reliability;
     const reliabilityScore = confidenceReport?.overallReliability.score ?? 0;
     const evidenceSummary = confidenceReport?.evidenceSummary;
     const limitations = confidenceReport?.limitations ?? [];
+    const verificationUrl = options.verificationUrl;
+    const verificationLink = verificationUrl && /^https?:\/\//i.test(verificationUrl)
+      ? verificationUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      : null;
 
-    // Format hours for description
-    const hours = Math.floor(stats.totalTimeInvestedMinutes / 60);
+    const minutes = stats.totalTimeInvestedMinutes;
 
     // Logic for automated content text
     const automatedContentText =
       stats.aiAssistedPercentage === 0
-        ? "no automated content detected by the ColabWize platform"
-        : `${stats.aiAssistedPercentage}% detected automated content`;
+        ? "no AI-applied characters recorded"
+        : `${stats.aiAssistedPercentage}% of observed characters flagged as AI applies`;
 
     const certificateDescription =
       options.description ||
       `<em>This evidence-backed certificate summarizes</em> the above-named account's documented contribution to
-       '<strong>${options.projectTitle || "Untitled Project"}</strong>' through <strong>${hours} hours</strong> of tracked activity,
-       <strong>${stats.manualEditsCount.toLocaleString()} tracked revisions</strong>, and <strong>${stats.automatedContentDetectText || automatedContentText}</strong>.
+       '<strong>${options.projectTitle || "Untitled Project"}</strong>' through <strong>${minutes.toLocaleString()} ${minutes === 1 ? "minute" : "minutes"}</strong> of observed writing,
+       <strong>${stats.manualEditsCount.toLocaleString()} server-observed updates</strong>, and <strong>${stats.automatedContentDetectText || automatedContentText}</strong>.
        The report expresses confidence in platform-observed evidence and does not claim proof of human authorship.`;
 
     // Academic Palette
@@ -570,16 +576,16 @@ export class AuthorshipCertificateGenerator {
 
         <div class="stats-row">
           <div class="stat-item">
-            <div class="stat-value">Over ${hours} Hours</div>
-            <div class="stat-label">Logged Time</div>
+            <div class="stat-value">${minutes.toLocaleString()} min</div>
+            <div class="stat-label">Observed writing</div>
           </div>
           <div class="stat-item">
              <div class="stat-value">${stats.manualEditsCount.toLocaleString()}</div>
-             <div class="stat-label">Total Revisions</div>
+             <div class="stat-label">Server updates</div>
           </div>
            <div class="stat-item">
              <div class="stat-value">${stats.aiAssistedPercentage === 0 ? "0%" : stats.aiAssistedPercentage + "%"}</div>
-             <div class="stat-label">Automated Content</div>
+             <div class="stat-label">AI share</div>
           </div>
         </div>
       </div>
@@ -612,7 +618,10 @@ export class AuthorshipCertificateGenerator {
           <div class="signature-line"></div>
           <div class="signature-text">Authorized Signature</div>
           <div style="font-family: 'Courier New', monospace; font-size: 9pt; margin-top: 5px; color: ${colors.border}; font-weight: bold;"><strong>Certificate ID:</strong> ${certificateId}</div>
-          <div style="font-family: 'Cormorant Garamond', serif; font-size: 9pt; color: ${colors.secondaryText}; margin-top: 2px;">Verify at: colabwize.com/verify</div>
+          ${options.revisionSha256 ? `<div style="font: 8pt Courier New, monospace; margin-top: 4px;">Document revision: ${options.revisionSha256.slice(0, 16)}</div>` : ""}
+          ${verificationLink ? `<div style="font-family: 'Cormorant Garamond', serif; font-size: 9pt; color: ${colors.secondaryText}; margin-top: 2px;">
+            Verify at <a href="${verificationLink}" style="color: inherit; overflow-wrap: anywhere;">${verificationLink}</a>
+          </div>` : ""}
         </div>
 
         <!-- Seal CENTER -->
@@ -666,13 +675,13 @@ export class AuthorshipCertificateGenerator {
     userName: string,
     projectTitle: string
   ): string {
-    const hours = Math.floor(stats.totalTimeInvestedMinutes / 60);
+    const minutes = stats.totalTimeInvestedMinutes;
 
     // Default to the new detailed description logic for all types as requested for MVP uniformity
-    return `This document certifies that <strong>${userName}</strong> has demonstrated genuine authorship of 
-            "<strong>${projectTitle || "Untitled Project"}</strong>" through over <strong>${hours} hours</strong> of documented manual work 
-        and <strong>${stats.manualEditsCount.toLocaleString()} tracked revisions</strong>, with <strong>${stats.aiAssistedPercentage}% detected automated content</strong>. 
-            This certificate validates the process of creation, ensuring transparency and academic honesty.`;
+    return `This document certifies that <strong>${userName}</strong> has observed writing evidence for
+            "<strong>${projectTitle || "Untitled Project"}</strong>" covering <strong>${minutes.toLocaleString()} ${minutes === 1 ? "minute" : "minutes"}</strong> of server-observed writing
+        and <strong>${stats.manualEditsCount.toLocaleString()} server-observed updates</strong>, with <strong>${stats.aiAssistedPercentage}% of characters flagged as AI applies</strong>.
+            This certificate records platform-observed evidence. It does not prove human authorship.`;
   }
 
   /**

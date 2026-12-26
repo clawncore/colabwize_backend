@@ -7,6 +7,7 @@ export const SENDER_IDENTITIES = {
   VERIFY: "ColabWize Verify <verify@colabwize.com>",
   SECURITY: "ColabWize Security <security@colabwize.com>",
   NOTIFICATIONS: "ColabWize Notifications <notifications@colabwize.com>",
+  SUBMISSIONS: "ColabWize Submissions <submissions@colabwize.com>",
   BILLING: "ColabWize Billing <billing@colabwize.com>",
   HELP: "ColabWize Help <help@colabwize.com>",
   SUPPORT: "ColabWize Support <support@colabwize.com>",
@@ -28,6 +29,8 @@ export interface EmailOptions {
   subject: string;
   html: string;
   text?: string;
+  /** Extra SMTP/API headers (e.g. OTP-Token for mail clients) */
+  headers?: Record<string, string>;
   attachments?: Array<{
     filename: string;
     content: Buffer;

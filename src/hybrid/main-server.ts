@@ -24,12 +24,13 @@ import {
 
 import { scheduleCleanupTask } from "../scheduledTasks/cleanupExpiredItems";
 import { scheduleVersionCleanupTask } from "../scheduledTasks/versionCleanupTask";
-import { scheduleSearchAlertsTask } from "../scheduledTasks/checkSearchAlerts";
 import { scheduleVersionSchedulingTask } from "../scheduledTasks/versionSchedulingTask";
 import { scheduleTaskReminderTask } from "../scheduledTasks/taskReminderTask";
 import { scheduleInboxWorkerTask } from "../scheduledTasks/inboxWorker";
 import { scheduleActivityCleanupTask } from "../scheduledTasks/activityCleanupTask";
+import { schedulePlaybackTrailWorker } from "../scheduledTasks/playbackTrailWorker";
 import { scheduleReferralExpirationTask } from "../scheduledTasks/referralExpirationTask";
+import { scheduleReviewReminderTask } from "../scheduledTasks/reviewReminderTask";
 import grammarRouter from "../api/grammar/index";
 import demoRouter from "../api/demo/index";
 // Import collaboration server
@@ -46,13 +47,16 @@ import teamChatRouter from "../api/team-chat/index";
 import pdfRouter from "../api/pdf/index";
 import workspacesRouter from "../api/workspaces/index";
 import authorshipRouter from "../api/authorship/index";
+import certificateVerificationRouter from "../api/certificates/verify";
 import aiDetectionRouter from "../api/ai-detection/index";
 import analyticsRouter from "../api/analytics/index";
 import subscriptionRouter from "../api/subscription/index";
 import webhookRouter from "../api/webhooks/lemonsqueezy";
 import usersRouter from "../api/users/index";
 import documentUploadRouter from "../api/documents/documentUpload";
-import fileProcessingRouter from "../api/files/fileProcessing";
+import fileProcessingRouter from "../api/files/index";
+import collabWorkerRouter from "../api/internal/collabWorker";
+import mediaRouter from "../api/media/redirect";
 import projectsRouter from "../api/projects/projects";
 import editorRouter from "../api/editor/index";
 import recyclebinRouter from "../api/recyclebin/route";
@@ -75,10 +79,14 @@ import unsplashRouter from "../api/integrations/unsplash";
 import searchAlertsRouter from "../api/search-alerts/index";
 import researchRouter from "../api/research/index";
 import freeRouter from "../api/free/index";
+import naturalizerRouter from "../api/naturalizer/index";
+import unsubscribeRouter from "../api/unsubscribe";
 import maintenanceStatusRouter from "../api/public/maintenance-status";
 import auditRouter from "../audit/index";
 import { initializeSubscriptionJobs } from "../jobs/subscriptionJobs";
 import { initializeSearchAlertJobs } from "../jobs/searchAlertJobs";
+import { initializeAccountDeletionJobs } from "../jobs/accountDeletionJobs";
+import accountRestoreRouter from "../api/account/restore";
 import adminRouter from "../admin/api/index";
 import observabilityRouter from "../admin/api/observability";
 import adminAuthRouter from "../admin/api/adminAuth";
@@ -87,7 +95,13 @@ import ltiRouter from "../routes/lti";
 import adminMonitoringRouter from "../admin/api/monitoring";
 import adminOperationsRouter from "../admin/api/operations";
 import adminSystemHealthRouter from "../admin/api/system-health";
+import { registerHeartbeat, trackCompanionErrors } from "../admin/services/companionTelemetry";
+import { startCompanionMonitor } from "../admin/services/companionNotifications";
+import adminPulseRouter from "../admin/api/pulse";
+import adminAuthChallengeRouter from "../admin/api/auth-challenge";
+import adminDevicesRouter from "../admin/api/devices";
 import adminSecurityRouter from "../admin/api/security";
+import adminFeedbackRouter from "../admin/api/feedback";
 import adminPlatformRouter from "../admin/api/platform";
 import adminRemoteRouter from "../admin/api/remote";
 import publicBlogsRouter from "../api/blogs/index";
@@ -102,8 +116,14 @@ import referencesRouter from "../api/references/index";
 import collectionsRouter from "../api/references/collections";
 import googleDriveApiRouter from "../api/google-drive/index";
 import onedriveApiRouter from "../api/onedrive/index";
+import journalsRouter from "../api/journals/index";
+import reviewRouter from "../api/reviews/index";
+import verificationRouter from "../api/verification";
+import orcidRouter from "../api/verification/orcid";
+import { documentVerificationRouter, adminDocumentVerificationRouter } from "../api/verification/documents";
 
 const app: Application = express();
+app.use(trackCompanionErrors);
 
 /** Clean up stale temp files from previous runs (files older than 1 hour) */
 function cleanupStaleTempFiles(): void {
@@ -131,14 +151,14 @@ function cleanupStaleTempFiles(): void {
 }
 
 // Start Scheduled Tasks
-scheduleSearchAlertsTask();
-scheduleCleanupTask();
 scheduleVersionCleanupTask();
 scheduleVersionSchedulingTask();
 scheduleTaskReminderTask();
 scheduleInboxWorkerTask();
 scheduleActivityCleanupTask(); // 7-day retention: purges realTimeActivity + authorshipActivity older than 7 days
+schedulePlaybackTrailWorker(); // hourly: compact cold playback segments + retention (R2 preferred)
 scheduleReferralExpirationTask(); // Daily 09:00 UTC: sends expiration reminders for referral-granted Plus trials
+scheduleReviewReminderTask(); // Daily 09:00 UTC: sends review invitation reminders and expirations
 
 // Trust only the Render/Cloudflare proxy chain (not open to all)
 app.set("trust proxy", ["loopback", "linklocal", "uniquelocal"]);
@@ -208,7 +228,39 @@ app.use(cors(corsOptions));
 app.options("*", cors(corsOptions));
 
 // Security headers (sets X-Content-Type-Options, HSTS, frameguard, etc.)
-app.use(helmet());
+// with a strict Content Security Policy for API responses.
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+        fontSrc: ["'self'", "https://fonts.gstatic.com"],
+        imgSrc: ["'self'", "data:", "https:"],
+        scriptSrc: ["'self'"],
+        connectSrc: ["'self'", "https://api.colabwize.com", "wss:", "ws:"],
+        frameAncestors: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
+      },
+    },
+    crossOriginEmbedderPolicy: true,
+    crossOriginOpenerPolicy: true,
+    crossOriginResourcePolicy: { policy: "same-site" },
+    dnsPrefetchControl: { allow: false },
+    frameguard: { action: "deny" },
+    hidePoweredBy: true,
+    hsts: {
+      maxAge: 31536000,
+      includeSubDomains: true,
+      preload: true,
+    },
+    ieNoOpen: true,
+    noSniff: true,
+    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    xssFilter: true,
+  }),
+);
 
 // Webhooks MUST be registered BEFORE global express.json to get raw body
 // Important for signature verification (LemonSqueezy, etc.)
@@ -223,6 +275,9 @@ app.use(
   }),
 );
 
+// PartyServer calls this with a shared secret. It is not a user session.
+app.use("/api/internal/collab", collabWorkerRouter);
+
 // Apply Global API Rate Limiter
 // Stops generic abuse/scraping
 app.use(apiLimiter);
@@ -234,8 +289,10 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   (req as any).startTime = Date.now();
   (req as any).authTime = 0; // Will be populated by auth middleware
 
+  const loggedUrl = /^\/api\/v1\/verification\/orcid\/callback\/?$/i.test(req.path) ? req.path : req.url;
+
   // Log request start
-  console.log(`[ENTRY] ${req.method} ${req.url}`);
+  console.log(`[ENTRY] ${req.method} ${loggedUrl}`);
 
   // Log response time on finish
   res.on("finish", () => {
@@ -249,7 +306,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     // Structured performance log
     logger.log(logLevel, "Request Performance", {
       method: req.method,
-      url: req.url,
+      url: loggedUrl,
       status: res.statusCode,
       total_ms: duration,
       auth_ms: authTime,
@@ -260,11 +317,11 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     // Console output for immediate visibility
     if (duration > 300) {
       console.log(
-        `[PERF][SLOW] ${req.method} ${req.url} ${res.statusCode} - ${duration}ms (Auth: ${authTime}ms)`,
+        `[PERF][SLOW] ${req.method} ${loggedUrl} ${res.statusCode} - ${duration}ms (Auth: ${authTime}ms)`,
       );
     } else {
       console.log(
-        `[PERF] ${req.method} ${req.url} ${res.statusCode} - ${duration}ms (Auth: ${authTime}ms)`,
+        `[PERF] ${req.method} ${loggedUrl} ${res.statusCode} - ${duration}ms (Auth: ${authTime}ms)`,
       );
     }
   });
@@ -367,6 +424,7 @@ app.get("/", (req, res) => {
 
 // Mount routers with authentication
 const authMiddleware = authenticateExpressRequest;
+app.post("/api/presence/heartbeat", authMiddleware, registerHeartbeat);
 
 // Auth API (No authentication required for login/register)
 app.use("/api/auth", authLimiter, authRouter);
@@ -379,6 +437,8 @@ app.use("/api/maintenance-status", maintenanceStatusRouter);
 
 // Free tools API (no auth — rate-limited)
 app.use("/api/free", freeRouter);
+app.use("/api/naturalizer", naturalizerRouter);
+app.use("/api/unsubscribe", unsubscribeRouter);
 
 // AI Grammar Checker API
 app.use("/api/grammar", authMiddleware, grammarRouter);
@@ -388,7 +448,7 @@ app.use("/api/survey", authMiddleware, surveyRouter);
 
 app.use("/api/workspaces", workspacesRouter);
 app.use("/api/team-chat", teamChatRouter);
-app.use("/api/notifications", notificationsRouter);
+app.use("/api/notifications", authMiddleware, notificationsRouter);
 app.use("/api/pdf", pdfRouter);
 
 // Originality Map API (MVP Feature #1)
@@ -401,6 +461,7 @@ app.use("/api/citations", authMiddleware, citationsRouter);
 app.use("/api/annotations", authMiddleware, annotationsRouter);
 
 // Authorship Certificate API (MVP Feature #4)
+app.use("/api/authorship", certificateVerificationRouter);
 app.use("/api/authorship", authMiddleware, authorshipRouter);
 
 // AI Detection API
@@ -413,17 +474,11 @@ app.use("/api/ai-detection", authMiddleware, aiDetectionRouter);
 // its own auth (see src/audit/index.ts).
 app.use("/api/audit", auditRouter);
 
-// Apply auth middleware to notification routes
-app.use("/api/notifications", authMiddleware);
-
 // Assignment Integrity API
 app.use("/api/assignments", authMiddleware, apiLimiter, assignmentRouter);
 
 // LTI 1.3 Launch API (LMS Integration MVP)
 app.use("/api/lti", ltiRouter);
-
-// Mount the notifications router
-app.use("/api/notifications", notificationsRouter);
 
 // Analytics API
 app.use("/api/analytics", authMiddleware, analyticsRouter);
@@ -440,7 +495,11 @@ app.use("/api/admin/observability", adminOperationRateLimiter, observabilityRout
 app.use("/api/admin/monitoring", adminOperationRateLimiter, adminMonitoringRouter);
 app.use("/api/admin/operations", adminOperationRateLimiter, adminOperationsRouter);
 app.use("/api/admin/system-health", adminOperationRateLimiter, adminSystemHealthRouter);
+app.use("/api/admin/pulse", adminOperationRateLimiter, adminPulseRouter);
+app.use("/api/admin/auth-challenge", adminOperationRateLimiter, adminAuthChallengeRouter);
+app.use("/api/admin/devices", adminOperationRateLimiter, adminDevicesRouter);
 app.use("/api/admin/security", adminOperationRateLimiter, adminSecurityRouter);
+app.use("/api/admin/feedback", adminOperationRateLimiter, adminFeedbackRouter);
 app.use("/api/admin/platform", adminOperationRateLimiter, adminPlatformRouter);
 app.use("/api/admin/remote", adminOperationRateLimiter, adminRemoteRouter);
 app.use("/api/admin", adminOperationRateLimiter, adminRouter);
@@ -454,6 +513,7 @@ app.use("/api/documents", authMiddleware, uploadLimiter, documentUploadRouter);
 
 // File Processing API (Import/Export)
 app.use("/api/files", authMiddleware, fileProcessingRouter);
+app.use("/api/media", mediaRouter);
 
 // Images API (Upload to Supabase)
 app.use("/api/images", authMiddleware, uploadLimiter, imageRouter);
@@ -463,6 +523,7 @@ app.use("/api/behavioral-tracking", authMiddleware, behavioralTrackingRouter);
 
 // Users API (Authentication required)
 app.use("/api/users", authMiddleware, usersRouter);
+app.use("/api/account-restore", authLimiter, accountRestoreRouter);
 
 // Webhooks moved to before global express.json middleware
 // Moved to line ~88 to support raw body parsing
@@ -520,9 +581,6 @@ app.use("/api/search-alerts", authMiddleware, searchAlertsRouter);
 // Research Assistant API
 app.use("/api/research", authMiddleware, researchRouter);
 
-// Apply auth middleware to notification routes
-app.use("/api/notifications", authMiddleware);
-
 app.use("/api/zotero", zoteroRouter);
 app.use("/api/mendeley", mendeleyRouter);
 app.use("/api/references", referencesRouter);
@@ -534,6 +592,13 @@ app.use("/api/onedrive", onedriveApiRouter);
 // Publishing Platform (Phase 3) — export job API. The router applies its own
 // authentication; the worker is started once the DB is ready (see startServer).
 export const exportJobSystem = createExportJobSystem();
+app.use("/api/journals", journalsRouter);
+app.use("/api/reviews", reviewRouter);
+app.use("/api/v1/verification/document", documentVerificationRouter);
+app.use("/api/v1/admin/verification", adminOperationRateLimiter, adminDocumentVerificationRouter);
+app.use("/api/v1/verification/orcid", orcidRouter);
+app.use("/api/v1/verification", verificationRouter);
+
 app.use(
   "/api/publishing",
   createPublishingRouter(exportJobSystem.service, {
@@ -542,13 +607,30 @@ app.use(
   }),
 );
 
-// 404 handler
-app.use((req, res) => {
-  res.status(404).json({
-    success: false,
-    message: "Route not found",
+// Serve frontend static assets (production build)
+let frontendBuildPath = path.join(process.cwd(), "..", "build");
+if (!fs.existsSync(frontendBuildPath)) {
+  frontendBuildPath = path.join(process.cwd(), "..", "dist");
+}
+if (fs.existsSync(frontendBuildPath)) {
+  app.use(express.static(frontendBuildPath));
+  // SPA fallback: serve index.html for any non-API route
+  app.get("*", (req: Request, res: Response) => {
+    if (req.path.startsWith("/api/")) {
+      res.status(404).json({ success: false, message: "Route not found" });
+      return;
+    }
+    res.sendFile(path.join(frontendBuildPath, "index.html"));
   });
-});
+} else {
+  // 404 handler (dev mode, no frontend build present)
+  app.use((req, res) => {
+    res.status(404).json({
+      success: false,
+      message: "Route not found",
+    });
+  });
+}
 
 // Initialize recycle bin cleanup scheduler and subscription jobs inside startServer
 // to ensure DB is ready and catch errors properly
@@ -570,6 +652,7 @@ const startServer = async () => {
 
     // PRIORITY 1: Bind port immediately for Render
     const server = app.listen(PORT, "0.0.0.0", () => {
+      startCompanionMonitor();
       logger.info(`Server running on port ${PORT}`);
       console.log(`✅ Server running on http://0.0.0.0:${PORT}`);
     });
@@ -593,6 +676,7 @@ const startServer = async () => {
         RecycleBinService.scheduleCleanup();
         initializeSubscriptionJobs();
         initializeSearchAlertJobs();
+        initializeAccountDeletionJobs();
         logger.info("✅ Scheduled jobs initialized");
 
         // Publishing Platform (Phase 3): start the async export worker pool.

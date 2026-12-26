@@ -1,3 +1,4 @@
+import { companionRequired } from './companion';
 import { Request, Response, NextFunction } from "express";
 import { AdminAuthService } from "../services/adminAuthService";
 import { prisma } from "../../lib/prisma";
@@ -36,7 +37,7 @@ export const ADMIN_EMAIL_WHITELIST: string[] = [
  * token without requiring the global `authMiddleware` (which would reject the
  * dedicated admin JWT issued by /api/admin/auth/login).
  */
-async function resolveSupabaseUser(req: Request): Promise<any | null> {
+export async function resolveSupabaseUser(req: Request): Promise<any | null> {
   const existing = (req as any).user;
   if (existing) return existing;
 
@@ -84,7 +85,7 @@ export async function resolveAdminRole(req: Request): Promise<AdminRole | null> 
       const admin = await prisma.adminUser.findUnique({
         where: { id: adminPayload.adminId },
       });
-      if (!admin) return null;
+      if (!admin || (companionRequired(admin.email) && !adminPayload.companionVerified)) return null;
       (req as any).adminUser = {
         role: admin.role,
         email: admin.email,
@@ -99,7 +100,7 @@ export async function resolveAdminRole(req: Request): Promise<AdminRole | null> 
   const user = await resolveSupabaseUser(req);
   if (!user) return null;
   const email = (user.email || "").toLowerCase();
-  if (!email) return null;
+  if (!email || companionRequired(email)) return null;
 
   // 2a. Explicit whitelist of platform-staff accounts. These emails always get
   // super-admin access, so a missing/unmigrated `admin_users` table cannot

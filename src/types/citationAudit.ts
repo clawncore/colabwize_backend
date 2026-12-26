@@ -85,12 +85,17 @@ export interface CitationFlag {
 export type VerificationStatus =
   | "VERIFIED" // Paper found and matches
   | "UNVERIFIED" // Source could not be verified, but evidence is incomplete
-  | "VERIFICATION_FAILED" // Paper not found or low similarity
+  | "VERIFICATION_FAILED" // Paper not found or low similarity (legacy alias of NOT_FOUND)
+  | "NOT_FOUND" // Searched, no credible hit
+  | "METADATA_MISMATCH" // Found, but year/author/title disagree
   | "UNMATCHED_REFERENCE" // Inline citation has no matching reference
   | "INSUFFICIENT_INFO" // Citation too short to verify
   | "INSUFFICIENT_EVIDENCE" // External checks did not provide enough evidence
-  | "RETRY_REQUIRED" // Temporary provider/rate-limit failure
-  | "POTENTIAL_FABRICATION"; // Strong mismatch/retraction signal, not a final accusation
+  | "RETRY_REQUIRED" // Temporary provider/rate-limit failure (legacy umbrella)
+  | "PROVIDER_ERROR" // Upstream API failure
+  | "RATE_LIMITED" // Provider rate limit
+  | "RETRACTED" // Confirmed retracted source
+  | "POTENTIAL_FABRICATION"; // Strong fabrication signal — never used for outages
 
 export interface VerificationResult {
   inlineLocation: {
@@ -110,6 +115,7 @@ export interface VerificationResult {
     title: string;
     year?: number;
     url: string;
+    doi?: string;
     database: string;
     abstract?: string;
     isRetracted?: boolean;

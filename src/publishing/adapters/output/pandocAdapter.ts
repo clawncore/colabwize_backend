@@ -188,7 +188,10 @@ export class PandocOutputAdapter implements OutputAdapter {
       const buffer = await this.runner.run(args, html);
       if (target === "docx") {
         const styled = await applyDocxCitationStyling(buffer);
-        return buildResult(target, styled);
+        const laidOut = doc.settings.pageGeometry.columns === 2
+          ? await applyDocxColumns(styled)
+          : styled;
+        return buildResult(target, laidOut);
       }
       return buildResult(target, buffer);
     } catch (e) {
@@ -243,6 +246,27 @@ function isPandocMissing(e: unknown): boolean {
  * the blue "Hyperlink" style. Defensive: returns the input unchanged if it is
  * not a loadable .docx (e.g. a test mock or non-zip buffer).
  */
+/** Word ignores HTML column-count. A two-column paper needs sectPr cols. */
+async function applyDocxColumns(buffer: Buffer): Promise<Buffer> {
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const docFile = zip.file("word/document.xml");
+    if (!docFile) return buffer;
+    const xml = await docFile.async("string");
+    const cols = '<w:cols w:num="2" w:space="360"/>';
+    const out = /<w:cols\b/.test(xml)
+      ? xml
+          .replace(/<w:cols\b[^>]*\/>/g, cols)
+          .replace(/<w:cols\b[^>]*>[\s\S]*?<\/w:cols>/g, cols)
+      : xml.replace(/<\/w:sectPr>/g, `${cols}</w:sectPr>`);
+    if (out === xml) return buffer;
+    zip.file("word/document.xml", out);
+    return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+  } catch {
+    return buffer;
+  }
+}
+
 async function applyDocxCitationStyling(buffer: Buffer): Promise<Buffer> {
   try {
     const zip = await JSZip.loadAsync(buffer);

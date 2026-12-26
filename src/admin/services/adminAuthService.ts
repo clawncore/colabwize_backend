@@ -27,6 +27,7 @@ export interface AdminJwtPayload {
   role: string;
   type: 'admin';
   mfaVerified: boolean;
+  companionVerified?: boolean;
 }
 
 // Simple TOTP validator using Node crypto (HMAC SHA1).

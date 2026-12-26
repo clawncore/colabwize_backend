@@ -1,4 +1,6 @@
 import { createHash } from "crypto";
+import { generateJSON } from "@tiptap/html";
+import { documentTiptapExtensions } from "../utils/documentTiptapExtensions";
 
 // ─── Types (mirror src/services/citationMatcher.ts — keep in sync) ────────
 
@@ -137,10 +139,175 @@ export class CitationMappingService {
    * with `citation` and `bibliographyEntry` nodes linked by stable UUIDs.
    */
   static parseDocument(rawContent: string, format: "html" | "text"): any {
+    if (format === "html") {
+      return this.parseHtmlDocument(rawContent);
+    }
+
     const { bodyText, bibliographyText } = this.splitBibliography(rawContent, format);
     const allEntities = this.parseBibliography(bibliographyText);
     const { bodyJson, usedEntities } = this.mapInTextCitationsToJSON(bodyText, allEntities);
     return this.appendBibliographyToJSON(bodyJson, usedEntities, allEntities);
+  }
+
+  private static parseHtmlDocument(html: string): any {
+    const parsedDocument = generateJSON(html, documentTiptapExtensions);
+    const blocks = parsedDocument.content || [];
+    const referencesIndex = blocks.findIndex((block: any) =>
+      ["references", "bibliography", "works cited", "reference list"].includes(
+        this.getNodeText(block).trim().toLowerCase(),
+      ),
+    );
+    const bodyContent =
+      referencesIndex < 0 ? blocks : blocks.slice(0, referencesIndex);
+    const bibliographyContent =
+      referencesIndex < 0 ? [] : blocks.slice(referencesIndex + 1);
+    const bibliographyText = bibliographyContent
+      .map((block: any) => this.getNodeText(block).trim())
+      .filter(Boolean)
+      .join("\n\n");
+    const allEntities = this.parseBibliography(bibliographyText);
+    const ieeeMap = new Map<number, CitationEntity>();
+
+    for (const entity of allEntities) {
+      if (entity.ieeeNumber !== undefined) {
+        ieeeMap.set(entity.ieeeNumber, entity);
+      }
+    }
+
+    const usedEntities = new Map<string, CitationEntity>();
+    const bodyJson = {
+      type: "doc",
+      content: bodyContent.map((node: any) =>
+        this.mapCitationsInNode(node, ieeeMap, usedEntities),
+      ),
+    };
+
+    return this.appendBibliographyToJSON(bodyJson, usedEntities, allEntities);
+  }
+
+  private static getNodeText(node: any): string {
+    if (node.type === "text") return node.text || "";
+    return Array.isArray(node.content)
+      ? node.content.map((child: any) => this.getNodeText(child)).join("")
+      : "";
+  }
+
+  private static mapCitationsInNode(
+    node: any,
+    ieeeMap: Map<number, CitationEntity>,
+    usedEntities: Map<string, CitationEntity>,
+  ): any {
+    if (!Array.isArray(node.content)) return node;
+
+    const content: any[] = [];
+    let textRun: any[] = [];
+    const flushTextRun = () => {
+      if (textRun.length === 0) return;
+      content.push(...this.mapCitationsInTextRun(textRun, ieeeMap, usedEntities));
+      textRun = [];
+    };
+
+    for (const child of node.content) {
+      if (child.type === "text") {
+        textRun.push(child);
+        continue;
+      }
+      flushTextRun();
+      content.push(this.mapCitationsInNode(child, ieeeMap, usedEntities));
+    }
+    flushTextRun();
+
+    return { ...node, content };
+  }
+
+  private static mapCitationsInTextRun(
+    textRun: any[],
+    ieeeMap: Map<number, CitationEntity>,
+    usedEntities: Map<string, CitationEntity>,
+  ): any[] {
+    const text = textRun.map((node) => node.text).join("");
+    const matches: Array<{
+      type: "ieee" | "apa" | "chicago";
+      text: string;
+      start: number;
+      end: number;
+    }> = [];
+    const patterns = [
+      { type: "ieee" as const, regex: /\[\s*\d+(?:[\s,-]+\d+)*\s*\]/g },
+      {
+        type: "apa" as const,
+        regex: /\([A-Z][^()]{1,50}(?:,\s*(?:19|20)\d{2}[a-z]?)(?:\s*,?\s*[^)]*)?\)/g,
+      },
+      {
+        type: "chicago" as const,
+        regex: /\([A-Z][a-zÀ-ÿ-]+(?:\s+et al\.)?\s+(?:19|20)\d{2}[a-z]?\)/g,
+      },
+    ];
+
+    for (const { type, regex } of patterns) {
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(text)) !== null) {
+        if (
+          type !== "chicago" ||
+          !matches.some(
+            (existing) =>
+              match!.index >= existing.start && match!.index < existing.end,
+          )
+        ) {
+          matches.push({
+            type,
+            text: match[0],
+            start: match.index,
+            end: match.index + match[0].length,
+          });
+        }
+      }
+    }
+
+    const expandedMatches = expandIEEEMatches(matches, ieeeMap).sort(
+      (a, b) => a.start - b.start,
+    );
+    if (expandedMatches.length === 0) return textRun;
+
+    const result: any[] = [];
+    const appendText = (start: number, end: number) => {
+      let offset = 0;
+      for (const node of textRun) {
+        const nodeEnd = offset + node.text.length;
+        const fragmentStart = Math.max(start, offset);
+        const fragmentEnd = Math.min(end, nodeEnd);
+        if (fragmentStart < fragmentEnd) {
+          result.push({
+            ...node,
+            text: node.text.substring(fragmentStart - offset, fragmentEnd - offset),
+          });
+        }
+        offset = nodeEnd;
+      }
+    };
+
+    let lastIndex = 0;
+    for (const match of expandedMatches) {
+      if (match.start < lastIndex) continue;
+      appendText(lastIndex, match.start);
+
+      if (match.mappedEntity) {
+        usedEntities.set(match.mappedEntity.id, match.mappedEntity);
+        result.push({
+          type: "citation",
+          attrs: {
+            citationId: match.mappedEntity.id,
+            text: match.text,
+          },
+        });
+      } else {
+        appendText(match.start, match.end);
+      }
+
+      lastIndex = match.end;
+    }
+    appendText(lastIndex, text.length);
+    return result;
   }
 
   /**

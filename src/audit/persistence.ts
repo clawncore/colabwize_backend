@@ -58,7 +58,7 @@ function getVerificationEvidence(job: AuditJob): VerificationEvidenceInput[] {
 
 function getScoreSnapshot(job: AuditJob): ScoreSnapshotInput | null {
     const report = job.report;
-    if (!report) return null;
+    if (!report || report.partial || report.summary.complianceScore === null) return null;
 
     return {
         audit_job_id: job.auditId,
@@ -69,9 +69,7 @@ function getScoreSnapshot(job: AuditJob): ScoreSnapshotInput | null {
     };
 }
 
-async function persistJobReport(job: AuditJob, report: AuditReport) {
-    const client = getPrismaClient();
-    if (!client.auditReport) return;
+async function persistJobReport(client: any, job: AuditJob, report: AuditReport) {
 
     const verificationEvidence = getVerificationEvidence(job);
     const scoreSnapshot = getScoreSnapshot(job);
@@ -104,37 +102,37 @@ export async function persistAuditJob(job: AuditJob): Promise<void> {
 
     const client = getPrismaClient();
     if (!client.auditJob) {
-        console.error("[AuditPersistence] auditJob model not available on Prisma client — skipping persist");
-        return;
+        throw new Error("Audit persistence is unavailable");
     }
-    await client.auditJob.upsert({
-        where: { id: job.auditId },
-        create: {
-            id: job.auditId,
-            user_id: job.userId || null,
-            project_id: job.projectId || null,
-            document_id: job.documentId || null,
-            status: job.status,
-            current_stage: job.currentStage,
-            progress: job.progress,
-            started_at: new Date(job.startedAt),
-            completed_at: job.completedAt ? new Date(job.completedAt) : null,
-            error: job.error || null,
-            report: job.report ?? null,
-        },
-        update: {
-            status: job.status,
-            current_stage: job.currentStage,
-            progress: job.progress,
-            completed_at: job.completedAt ? new Date(job.completedAt) : null,
-            error: job.error || null,
-            report: job.report ?? null,
-        },
-    });
+    // Publish the completed status and report together.
+    await client.$transaction(async (transaction: any) => {
+        await transaction.auditJob.upsert({
+            where: { id: job.auditId },
+            create: {
+                id: job.auditId,
+                user_id: job.userId || null,
+                project_id: job.projectId || null,
+                document_id: job.documentId || null,
+                status: job.status,
+                current_stage: job.currentStage,
+                progress: job.progress,
+                started_at: new Date(job.startedAt),
+                completed_at: job.completedAt ? new Date(job.completedAt) : null,
+                error: job.error || null,
+            },
+            update: {
+                status: job.status,
+                current_stage: job.currentStage,
+                progress: job.progress,
+                completed_at: job.completedAt ? new Date(job.completedAt) : null,
+                error: job.error || null,
+            },
+        });
 
-    if (job.report) {
-        await persistJobReport(job, job.report);
-    }
+        if (job.report && job.status === "COMPLETED") {
+            await persistJobReport(transaction, job, job.report);
+        }
+    });
 }
 
 export function persistAuditJobInBackground(job: AuditJob) {
@@ -142,6 +140,91 @@ export function persistAuditJobInBackground(job: AuditJob) {
         const message = error instanceof Error ? error.message : "Unknown persistence error";
         console.error(`[AuditPersistence] Failed to persist job ${job.auditId}:`, message);
     });
+}
+
+/**
+ * Load a job (+ report) from Prisma. Used when the in-memory Map misses
+ * (restart, multi-instance, client resume).
+ */
+export async function loadAuditJobFromDatabase(auditId: string): Promise<AuditJob | null> {
+    if (!isPersistenceEnabled()) return null;
+
+    const client = getPrismaClient();
+    if (!client.auditJob) return null;
+
+    try {
+        const row = await client.auditJob.findUnique({
+            where: { id: auditId },
+            include: { report: { select: { report_json: true } } },
+        });
+        if (!row) return null;
+
+        return mapPersistedRowToJob(row);
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : "Unknown load error";
+        console.error(`[AuditPersistence] Failed to load job ${auditId}:`, message);
+        return null;
+    }
+}
+
+/**
+ * Latest completed audit for a document (or project if documentId omitted).
+ */
+export async function loadLatestAuditJob(params: {
+    documentId?: string;
+    projectId?: string;
+    userId?: string;
+}): Promise<AuditJob | null> {
+    if (!isPersistenceEnabled()) return null;
+
+    const client = getPrismaClient();
+    if (!client.auditJob) return null;
+
+    const where: Record<string, unknown> = { status: "COMPLETED" };
+    if (params.documentId) where.document_id = params.documentId;
+    if (params.projectId) where.project_id = params.projectId;
+    if (params.userId) where.user_id = params.userId;
+    if (!params.documentId && !params.projectId) return null;
+
+    try {
+        const row = await client.auditJob.findFirst({
+            where,
+            orderBy: [{ completed_at: "desc" }, { created_at: "desc" }],
+            include: { report: { select: { report_json: true } } },
+        });
+        if (!row) return null;
+        return mapPersistedRowToJob(row);
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : "Unknown load error";
+        console.error("[AuditPersistence] Failed to load latest job:", message);
+        return null;
+    }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapPersistedRowToJob(row: any): AuditJob {
+    let status = row.status as AuditJob["status"];
+    let error = row.error as string | undefined;
+
+    // Orphaned RUNNING rows after restart cannot continue — surface as failed.
+    if (status === "RUNNING") {
+        status = "FAILED";
+        error = error || "Audit interrupted (server restart). Please re-run the citation audit.";
+    }
+
+    return {
+        auditId: row.id,
+        documentId: row.document_id || "",
+        projectId: row.project_id || "",
+        userId: row.user_id || undefined,
+        status,
+        progress: typeof row.progress === "number" ? row.progress : 0,
+        currentStage: row.current_stage || "UNKNOWN",
+        startedAt: row.started_at ? new Date(row.started_at).toISOString() : new Date().toISOString(),
+        completedAt: row.completed_at ? new Date(row.completed_at).toISOString() : null,
+        error,
+        report: (row.report?.report_json as AuditReport) ?? null,
+    };
 }
 
 /**
@@ -157,7 +240,7 @@ export function persistAuditJobStatusInBackground(job: AuditJob) {
     if (!client.auditJob) {
         return; // Persistence not available (e.g. Prisma client not regenerated)
     }
-    client.auditJob.upsert({
+    return client.auditJob.upsert({
         where: { id: job.auditId },
         create: {
             id: job.auditId,
