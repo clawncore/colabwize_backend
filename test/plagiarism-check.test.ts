@@ -1,274 +1,101 @@
 /**
- * Tests for the free plagiarism-check endpoint logic.
- *
- * We test the handler function directly by invoking the route's stack
- * handler (skipping the rate-limit middleware wrapper). CopyscapeService
- * is mocked so tests run fully offline.
+ * Tests for the free plagiarism-check endpoint. The similarity service is
+ * mocked so these run offline. The route handler is called directly,
+ * skipping the rate limiter.
  */
-import { Request, Response, NextFunction } from "express";
+import { Request, Response } from "express";
 
-// ── Mock CopyscapeService BEFORE importing the router ────────────────────────
-const mockScanText = jest.fn();
+const mockCheck = jest.fn();
 
-jest.mock("../src/services/copyscapeService", () => ({
-  CopyscapeService: {
-    scanText: (...args: any[]) => mockScanText(...args),
-  },
+jest.mock("../src/services/similarityCheck", () => ({
+  checkSimilarity: (...args: unknown[]) => mockCheck(...args),
 }));
 
-// Mock logger
 jest.mock("../src/monitoring/logger", () => ({
   __esModule: true,
-  default: {
-    error: jest.fn(),
-    info: jest.fn(),
-    warn: jest.fn(),
-    debug: jest.fn(),
-  },
+  default: { error: jest.fn(), info: jest.fn(), warn: jest.fn(), debug: jest.fn() },
 }));
 
-// Import AFTER mocks
 import router from "../src/api/free/plagiarism-check";
 
-// ── Helper: extract the actual route handler (stack[1], skipping rate-limit) ─
-function getRouteHandler() {
-  const layers: any[] = (router as any).stack || [];
+type Handler = (req: Request, res: Response) => Promise<unknown>;
+
+function getRouteHandler(): Handler {
+  const layers = (router as unknown as { stack: Array<{ route?: { path: string; stack: Array<{ handle: Handler }> } }> }).stack;
   for (const layer of layers) {
-    const route = layer.route;
-    if (route && route.path === "/plagiarism-check" && route.methods.post) {
-      const routeStack = route.stack || [];
-      // stack[0] is rate-limit middleware wrapper (3 params), stack[1] is the
-      // actual handler (2 params: req, res). We test the real handler directly.
-      return routeStack[routeStack.length - 1].handle as (req: Request, res: Response) => Promise<void>;
+    if (layer.route && layer.route.path === "/plagiarism-check") {
+      const stack = layer.route.stack;
+      return stack[stack.length - 1].handle;
     }
   }
-  throw new Error("Route /plagiarism-check POST not found");
+  throw new Error("Route not found");
 }
 
 function mockResponse(): Response {
-  const res: Partial<Response> = {
-    status: jest.fn().mockReturnThis(),
-    json: jest.fn().mockReturnThis(),
-    end: jest.fn().mockReturnThis(),
-    setHeader: jest.fn().mockReturnThis(),
-  };
-  return res as Response;
+  return { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() } as unknown as Response;
 }
 
-function mockRequest(body: any): Request {
-  return { body } as Request;
+function call(body: unknown) {
+  const res = mockResponse();
+  return getRouteHandler()({ body } as Request, res).then(() => ({
+    res,
+    json: (res.json as jest.Mock).mock.calls[0][0],
+  }));
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
+const REPORT = {
+  totalWords: 9,
+  matchedWords: 0,
+  similarityPercent: 0,
+  sentencesTotal: 0,
+  sentencesChecked: 0,
+  referencesExcluded: false,
+  matches: [],
+  sources: [],
+  searched: [],
+};
 
 describe("POST /api/free/plagiarism-check", () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
+  beforeEach(() => jest.clearAllMocks());
+
+  it("returns the report for text", async () => {
+    mockCheck.mockResolvedValue(REPORT);
+    const { json } = await call({ text: "This is some sample text to check for plagiarism." });
+    expect(json.success).toBe(true);
+    expect(json.data.similarityPercent).toBe(0);
+    expect(json.data.processingTime).toBeGreaterThanOrEqual(0);
   });
 
-  it("should accept 'text' field and return 200 with results", async () => {
-    mockScanText.mockResolvedValue({
-      matches: [
-        {
-          start: 0, end: 50, similarity: 85,
-          sourceUrl: "https://example.com/source",
-          provider: "copyscape", confidence: "high", matchedWords: 5,
-        },
-      ],
-      summary: { queryWords: 9, cost: 0, count: 1, allPercentMatched: 50 },
-    });
-
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: "This is some sample text to check for plagiarism." });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    // The handler calls res.json() directly (Express defaults to 200)
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.success).toBe(true);
-    expect(jsonData.data.originalityScore).toBe(50);
-    expect(jsonData.data.similarityScore).toBe(50);
-    // "This is some sample text to check for plagiarism." = 9 words
-    expect(jsonData.data.totalWords).toBe(9);
-    expect(jsonData.data.matches).toHaveLength(1);
-    expect(jsonData.data.processingTime).toBeGreaterThanOrEqual(0);
-    expect(jsonData.data.matchedWords).toBe(5);
-    // If status was called, it should be 200
-    if ((res.status as jest.Mock).mock.calls.length > 0) {
-      expect(res.status).toHaveBeenCalledWith(200);
-    }
+  it("accepts the legacy content field", async () => {
+    mockCheck.mockResolvedValue(REPORT);
+    await call({ content: "Hello world this is a test" });
+    expect(mockCheck).toHaveBeenCalledWith("Hello world this is a test");
   });
 
-  it("should accept legacy 'content' field (backward compatibility)", async () => {
-    mockScanText.mockResolvedValue({
-      matches: [],
-      summary: { queryWords: 5, cost: 0, count: 0, allPercentMatched: 0 },
-    });
-
-    const handler = getRouteHandler();
-    const req = mockRequest({ content: "Hello world this is a test" });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.success).toBe(true);
-    expect(jsonData.data.originalityScore).toBe(100);
-    expect(jsonData.data.similarityScore).toBe(0);
+  it("prefers text over content", async () => {
+    mockCheck.mockResolvedValue(REPORT);
+    await call({ text: "primary", content: "fallback" });
+    expect(mockCheck).toHaveBeenCalledWith("primary");
   });
 
-  it("should prefer 'text' over 'content' when both are provided", async () => {
-    mockScanText.mockResolvedValue({
-      matches: [],
-      summary: { queryWords: 3, cost: 0, count: 0, allPercentMatched: 0 },
-    });
-
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: "primary content", content: "fallback content" });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    expect(mockScanText).toHaveBeenCalledWith("primary content");
-  });
-
-  it("should return 400 when neither text nor content is provided", async () => {
-    const handler = getRouteHandler();
-    const req = mockRequest({});
-    const res = mockResponse();
-
-    await handler(req, res);
-
+  it.each([[{}], [{ text: "   " }], [{ text: 12345 }]])("rejects %j with 400", async (body) => {
+    const { res, json } = await call(body);
     expect(res.status).toHaveBeenCalledWith(400);
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.success).toBe(false);
-    expect(jsonData.message).toMatch(/content is required/i);
+    expect(json.success).toBe(false);
+    expect(mockCheck).not.toHaveBeenCalled();
   });
 
-  it("should return 400 when text is empty or whitespace only", async () => {
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: "   " });
-    const res = mockResponse();
-
-    await handler(req, res);
-
+  it("rejects more than 5000 words", async () => {
+    const { res, json } = await call({ text: Array(5001).fill("word").join(" ") });
     expect(res.status).toHaveBeenCalledWith(400);
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.success).toBe(false);
+    expect(json.error).toMatch(/5000 words/);
   });
 
-  it("should return 400 when text is not a string", async () => {
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: 12345 });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    expect(res.status).toHaveBeenCalledWith(400);
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.success).toBe(false);
-  });
-
-  it("should return 400 when content exceeds 5000 words", async () => {
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: Array(5001).fill("word").join(" ") });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    expect(res.status).toHaveBeenCalledWith(400);
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.success).toBe(false);
-    expect(jsonData.message).toMatch(/word limit/i);
-  });
-
-  it("should return 500 when CopyscapeService throws", async () => {
-    mockScanText.mockRejectedValue(new Error("Service down"));
-
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: "Some text" });
-    const res = mockResponse();
-
-    await handler(req, res);
-
+  it("returns 500 with a generic message when the service throws", async () => {
+    mockCheck.mockRejectedValue(new Error("boom"));
+    const { res, json } = await call({ text: "Some text" });
     expect(res.status).toHaveBeenCalledWith(500);
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.success).toBe(false);
-    expect(jsonData.message).toBe("Service down");
-  });
-
-  it("should calculate matchedWords from matches", async () => {
-    mockScanText.mockResolvedValue({
-      matches: [
-        { start: 0, end: 10, similarity: 80, sourceUrl: "a", provider: "internal", confidence: "high", matchedWords: 3 },
-        { start: 10, end: 20, similarity: 70, sourceUrl: "b", provider: "internal", confidence: "medium", matchedWords: 7 },
-      ],
-      summary: { queryWords: 10, cost: 0, count: 2, allPercentMatched: 75 },
-    });
-
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: "sample text here" });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.data.matchedWords).toBe(10); // 3 + 7
-    expect(jsonData.data.originalityScore).toBe(25); // 100 - 75
-  });
-
-  it("should return 100% originality when no matches found", async () => {
-    mockScanText.mockResolvedValue({
-      matches: [],
-      summary: { queryWords: 5, cost: 0, count: 0, allPercentMatched: 0 },
-    });
-
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: "completely original content" });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    expect(jsonData.data.originalityScore).toBe(100);
-    expect(jsonData.data.similarityScore).toBe(0);
-    expect(jsonData.data.matches).toHaveLength(0);
-    expect(jsonData.data.matchedWords).toBe(0);
-  });
-
-  it("should pass the correct content to CopyscapeService.scanText", async () => {
-    mockScanText.mockResolvedValue({
-      matches: [],
-      summary: { queryWords: 3, cost: 0, count: 0, allPercentMatched: 0 },
-    });
-
-    const handler = getRouteHandler();
-    const testText = "unique test content";
-    const req = mockRequest({ text: testText });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    expect(mockScanText).toHaveBeenCalledWith(testText);
-  });
-
-  it("should handle matches without matchedWords field", async () => {
-    mockScanText.mockResolvedValue({
-      matches: [
-        { start: 0, end: 10, similarity: 85, sourceUrl: "a", provider: "copyscape", confidence: "high" },
-      ],
-      summary: { queryWords: 5, cost: 0, count: 1, allPercentMatched: 85 },
-    });
-
-    const handler = getRouteHandler();
-    const req = mockRequest({ text: "test content" });
-    const res = mockResponse();
-
-    await handler(req, res);
-
-    const jsonData = (res.json as jest.Mock).mock.calls[0][0];
-    // Should treat missing matchedWords as 0
-    expect(jsonData.data.matchedWords).toBe(0);
+    expect(json.success).toBe(false);
+    expect(json.error).not.toMatch(/boom/);
   });
 });

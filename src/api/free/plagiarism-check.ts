@@ -1,85 +1,73 @@
 /**
- * Free plagiarism check endpoint — uses CopyscapeService.scanText().
+ * Free plagiarism check endpoint.
  *
- * Public (no auth required), rate-limited. Powers the SEO
- * PlagiarismChecker landing page. Wraps the existing Copyscape
- * service and maps the response to the format the frontend expects.
+ * Public (no auth) but rate-limited. Powers the free Plagiarism Checker page.
+ * Compares the submitted text against real open sources (Wikipedia and open
+ * access research papers) and only reports wording a source confirmed.
  */
 import express, { Request, Response } from "express";
 import rateLimit from "express-rate-limit";
+import { z } from "zod";
 import logger from "../../monitoring/logger";
-import { CopyscapeService } from "../../services/copyscapeService";
+import { checkSimilarity } from "../../services/similarityCheck";
 
 const router = express.Router();
 
-const MAX_WORDS = 5000;
+export const MAX_WORDS = 5000;
+
+const bodySchema = z
+  .object({
+    text: z.string().optional(),
+    content: z.string().optional(),
+  })
+  .transform((b) => (b.text ?? b.content ?? "").trim())
+  .pipe(
+    z
+      .string()
+      .min(1, "Paste some text to check.")
+      .refine((t) => t.split(/\s+/).length <= MAX_WORDS, {
+        message: `The free checker takes up to ${MAX_WORDS} words at a time.`,
+      })
+  );
 
 const plagiarismLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000, // 1 hour
-  max: 20,                   // 20 free checks per hour
-  message: {
-    success: false,
-    message: "Free plagiarism check limit reached. Try again in an hour.",
-  },
+  windowMs: 60 * 60 * 1000,
+  max: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  handler: (_req, res) =>
+    res.status(429).json({
+      success: false,
+      error: "You have used the free checks for this hour. Please try again later.",
+      code: "RATE_LIMITED",
+    }),
 });
 
-router.post(
-  "/plagiarism-check",
-  plagiarismLimiter,
-  async (req: Request, res: Response) => {
-    const startTime = Date.now();
-
-    try {
-      // Accept both "text" (what the frontend sends) and "content" (legacy)
-      const { text, content } = req.body as { text?: string; content?: string };
-      const inputText = text ?? content;
-
-      if (!inputText || typeof inputText !== "string" || inputText.trim().length === 0) {
-        return res.status(400).json({
-          success: false,
-          message: "Content is required and must be a non-empty string.",
-        });
-      }
-
-      const words = inputText.split(/\s+/);
-      const wordCount = words.length;
-
-      if (wordCount > MAX_WORDS) {
-        return res.status(400).json({
-          success: false,
-          message: `Content exceeds ${MAX_WORDS} word limit for the free tool.`,
-        });
-      }
-
-      const { matches, summary } = await CopyscapeService.scanText(inputText);
-      const processingTime = Date.now() - startTime;
-
-      // Map to the format the frontend PlagiarismChecker expects
-      const similarityScore = summary.allPercentMatched || 0;
-      const originalityScore = Math.max(0, 100 - similarityScore);
-      const matchedWords = matches.reduce((sum, m) => sum + (m.matchedWords || 0), 0);
-
-      return res.json({
-        success: true,
-        data: {
-          originalityScore,
-          similarityScore,
-          totalWords: wordCount,
-          matchedWords,
-          matches,
-          processingTime,
-        },
-      });
-    } catch (error: any) {
-      logger.error("Free plagiarism check failed", { error: error.message });
-      return res.status(500).json({
-        success: false,
-        message: "Plagiarism check failed. Please try again.",
-      });
-    }
+router.post("/plagiarism-check", plagiarismLimiter, async (req: Request, res: Response) => {
+  const startedAt = Date.now();
+  const parsed = bodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      error: parsed.error.issues[0]?.message ?? "Invalid request",
+    });
   }
-);
+
+  try {
+    const report = await checkSimilarity(parsed.data);
+    return res.json({
+      success: true,
+      data: { ...report, processingTime: Date.now() - startedAt },
+    });
+  } catch (err) {
+    logger.error("Free plagiarism check failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return res.status(500).json({
+      success: false,
+      error: "The check failed. Please try again.",
+    });
+  }
+});
 
 export default router;
